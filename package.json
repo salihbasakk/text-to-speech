@@ -9,6 +9,8 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@breezystack/lamejs": "^1.2.7",
+    "@google/genai": "^3.12.0",
     "lucide-react": "^1.94.0",
     "msedge-tts": "^2.1.1",
     "next": "16.5.3",

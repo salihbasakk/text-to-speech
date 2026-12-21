@@ -37,14 +37,29 @@ import type {
   PodcastScriptResponse,
   PodcastTurn,
 } from "@/app/api/podcast/route";
+import type { TtsErrorCode } from "@/app/api/tts/route";
 
 type Mode = "podcast-2host" | "en-to-tr" | "tr-direct";
+
 type VoiceId =
-  | "tr-TR-AhmetNeural"
+  | "Aoede"
+  | "Kore"
+  | "Leda"
+  | "Charon"
+  | "Puck"
+  | "Orus"
   | "tr-TR-EmelNeural"
-  | "en-US-BrianMultilingualNeural"
-  | "en-US-AvaMultilingualNeural"
-  | "en-US-EmmaMultilingualNeural";
+  | "tr-TR-AhmetNeural";
+
+interface VoiceOption {
+  id: VoiceId;
+  engine: "gemini" | "edge";
+  gender: "female" | "male";
+  shortSlug: string;
+  name: string;
+  desc: string;
+  badge: string;
+}
 
 interface UploadedDocMeta {
   kind: "pdf" | "text";
@@ -62,9 +77,9 @@ const SPEED_OPTIONS = [
 ] as const;
 
 const TONE_OPTIONS = [
-  { label: "Podcast · Sıcak", pitch: "-3Hz" },
-  { label: "Doğal · Dengeli", pitch: "+0Hz" },
-  { label: "Canlı · Dinamik", pitch: "+2Hz" },
+  { label: "Podcast · Sıcak", pitch: "-3Hz", toneKey: "warm" },
+  { label: "Doğal · Dengeli", pitch: "+0Hz", toneKey: "natural" },
+  { label: "Canlı · Dinamik", pitch: "+2Hz", toneKey: "lively" },
 ] as const;
 
 const PODCAST_LENGTH_OPTIONS: {
@@ -77,59 +92,87 @@ const PODCAST_LENGTH_OPTIONS: {
   { id: "detailed", label: "Detaylı İnceleme", desc: "~14–18 dk" },
 ];
 
-const VOICE_OPTIONS: {
-  id: VoiceId;
-  gender: "female" | "male";
-  shortSlug: string;
-  name: string;
-  desc: string;
-  badge?: string;
-}[] = [
+const VOICE_OPTIONS: VoiceOption[] = [
+  // Female Voices (Left Column)
+  {
+    id: "Aoede",
+    engine: "gemini",
+    gender: "female",
+    shortSlug: "zeynep",
+    name: "Zeynep",
+    desc: "Doğal & Akıcı İnsan Sesi",
+    badge: "AI İnsan",
+  },
+  {
+    id: "Kore",
+    engine: "gemini",
+    gender: "female",
+    shortSlug: "selin",
+    name: "Selin",
+    desc: "Net & Tok Anlatıcı",
+    badge: "AI İnsan",
+  },
+  {
+    id: "Leda",
+    engine: "gemini",
+    gender: "female",
+    shortSlug: "elif",
+    name: "Elif",
+    desc: "Genç & Samimi Sohbet",
+    badge: "AI İnsan",
+  },
   {
     id: "tr-TR-EmelNeural",
+    engine: "edge",
     gender: "female",
     shortSlug: "emel",
     name: "Emel",
-    desc: "Tam Türkçe Telaffuz",
-    badge: "Anadil TR",
+    desc: "Sınırsız Standart Ses",
+    badge: "Sınırsız",
+  },
+  // Male Voices (Right Column)
+  {
+    id: "Charon",
+    engine: "gemini",
+    gender: "male",
+    shortSlug: "mert",
+    name: "Mert",
+    desc: "Belgesel & Podcast Sesi",
+    badge: "AI İnsan",
   },
   {
-    id: "en-US-AvaMultilingualNeural",
-    gender: "female",
-    shortSlug: "ava",
-    name: "Ava",
-    desc: "Akıcı Anlatıcı",
-    badge: "Podcast",
+    id: "Puck",
+    engine: "gemini",
+    gender: "male",
+    shortSlug: "can",
+    name: "Can",
+    desc: "Enerjik & Samimi Sohbet",
+    badge: "AI İnsan",
   },
   {
-    id: "en-US-EmmaMultilingualNeural",
-    gender: "female",
-    shortSlug: "emma",
-    name: "Emma",
-    desc: "Yumuşak Sohbet Tonu",
-    badge: "Podcast",
+    id: "Orus",
+    engine: "gemini",
+    gender: "male",
+    shortSlug: "kerem",
+    name: "Kerem",
+    desc: "Olgun & Tok Anlatıcı",
+    badge: "AI İnsan",
   },
   {
     id: "tr-TR-AhmetNeural",
+    engine: "edge",
     gender: "male",
     shortSlug: "ahmet",
     name: "Ahmet",
-    desc: "Tam Türkçe Telaffuz",
-    badge: "Anadil TR",
-  },
-  {
-    id: "en-US-BrianMultilingualNeural",
-    gender: "male",
-    shortSlug: "brian",
-    name: "Brian",
-    desc: "Sıcak Sohbet Tonu",
-    badge: "Podcast",
+    desc: "Sınırsız Standart Ses",
+    badge: "Sınırsız",
   },
 ];
 
 const PREVIEW_SAMPLE_TEXT =
-  "Merhaba! Bugünkü bölümümüzde bu konuyu birlikte, keyifli bir sohbet havasında konuşacağız.";
+  "Merhaba! Bugün bu konuyu gerçek bir podcast sohbeti tadında, doğal bir sesle birlikte inceleyeceğiz.";
 const PODCAST_COOLDOWN_STORAGE_KEY = "tts_podcast_blocked_until";
+const AI_VOICE_COOLDOWN_STORAGE_KEY = "tts_ai_voice_blocked_until";
 
 function slugifyText(input: string, maxLen = 42): string {
   return (
@@ -191,6 +234,14 @@ function splitIntoBalancedSections(text: string, partsCount: number): string[] {
   return sections;
 }
 
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const result: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    result.push(items.slice(i, i + size));
+  }
+  return result;
+}
+
 export default function TtsStudio() {
   const [mode, setMode] = useState<Mode>("podcast-2host");
   const [podcastLength, setPodcastLength] = useState<PodcastLength>("standard");
@@ -200,12 +251,14 @@ export default function TtsStudio() {
   const [canRetryPodcastCheck, setCanRetryPodcastCheck] =
     useState<boolean>(false);
 
-  // Single-narrator voice + 2-host voices
-  const [singleVoice, setSingleVoice] = useState<VoiceId>("tr-TR-AhmetNeural");
-  const [femaleHostVoice, setFemaleHostVoice] =
-    useState<VoiceId>("tr-TR-EmelNeural");
-  const [maleHostVoice, setMaleHostVoice] =
-    useState<VoiceId>("tr-TR-AhmetNeural");
+  const [aiVoicesDisabledReason, setAiVoicesDisabledReason] = useState<
+    string | null
+  >(null);
+
+  // Default to human Gemini voices (Zeynep = Aoede, Mert = Charon)
+  const [singleVoice, setSingleVoice] = useState<VoiceId>("Charon");
+  const [femaleHostVoice, setFemaleHostVoice] = useState<VoiceId>("Aoede");
+  const [maleHostVoice, setMaleHostVoice] = useState<VoiceId>("Charon");
 
   const [speedIndex, setSpeedIndex] = useState<number>(1);
   const [toneIndex, setToneIndex] = useState<number>(0);
@@ -256,9 +309,14 @@ export default function TtsStudio() {
   const selectedSpeed = SPEED_OPTIONS[speedIndex];
   const selectedTone = TONE_OPTIONS[toneIndex];
 
+  const singleVoiceMeta =
+    VOICE_OPTIONS.find((v) => v.id === singleVoice) ?? VOICE_OPTIONS[4];
+  const chunkSizeForSingleMode =
+    singleVoiceMeta.engine === "gemini" ? 2400 : 1400;
+
   const chunksPreview = useMemo(
-    () => splitIntoChunks(sourceText, 1400, podcastClean),
-    [sourceText, podcastClean]
+    () => splitIntoChunks(sourceText, chunkSizeForSingleMode, podcastClean),
+    [sourceText, chunkSizeForSingleMode, podcastClean]
   );
 
   const estimatedDuration = useMemo(() => {
@@ -311,30 +369,76 @@ export default function TtsStudio() {
     }
   };
 
-  const recheckPodcastQuota = async () => {
-    if (typeof window !== "undefined") {
+  const applyAiVoicesDisabled = (reason: string, blockedUntil?: number) => {
+    setAiVoicesDisabledReason(reason);
+    // Switch any active Gemini voice selection to unlimited native Turkish voices
+    setFemaleHostVoice("tr-TR-EmelNeural");
+    setMaleHostVoice("tr-TR-AhmetNeural");
+    setSingleVoice((prev) => {
+      const opt = VOICE_OPTIONS.find((v) => v.id === prev);
+      if (!opt || opt.engine === "edge") return prev;
+      return opt.gender === "female" ? "tr-TR-EmelNeural" : "tr-TR-AhmetNeural";
+    });
+
+    if (blockedUntil && typeof window !== "undefined") {
       try {
-        window.localStorage.removeItem(PODCAST_COOLDOWN_STORAGE_KEY);
+        window.localStorage.setItem(
+          AI_VOICE_COOLDOWN_STORAGE_KEY,
+          String(blockedUntil)
+        );
       } catch {
         // ignore storage errors
       }
     }
+  };
+
+  const recheckAllQuotas = async () => {
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.removeItem(PODCAST_COOLDOWN_STORAGE_KEY);
+        window.localStorage.removeItem(AI_VOICE_COOLDOWN_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+    }
     try {
-      const res = await fetch("/api/podcast", { method: "GET" });
-      const data = (await res.json()) as {
+      const [podRes, ttsRes] = await Promise.all([
+        fetch("/api/podcast", { method: "GET" }),
+        fetch("/api/tts", { method: "GET" }),
+      ]);
+      const podData = (await podRes.json()) as {
         available?: boolean;
         code?: PodcastErrorCode;
         blockedUntil?: number;
       };
-      if (data.available === false) {
-        if (data.code === "NO_API_KEY") {
+      const ttsData = (await ttsRes.json()) as {
+        geminiVoicesAvailable?: boolean;
+        code?: TtsErrorCode;
+        blockedUntil?: number;
+      };
+
+      if (podData.available === false) {
+        if (podData.code === "NO_API_KEY") {
           applyPodcastDisabled("API Anahtarı Eklenmedi", undefined, false);
-        } else if (data.code === "QUOTA_EXCEEDED") {
-          applyPodcastDisabled("Ücretsiz Limit Doldu", data.blockedUntil, true);
+        } else if (podData.code === "QUOTA_EXCEEDED") {
+          applyPodcastDisabled(
+            "Ücretsiz Limit Doldu",
+            podData.blockedUntil,
+            true
+          );
         }
       } else {
         setPodcastDisabledReason(null);
         setCanRetryPodcastCheck(false);
+      }
+
+      if (ttsData.geminiVoicesAvailable === false) {
+        applyAiVoicesDisabled("AI Ses Kotası Doldu", ttsData.blockedUntil);
+      } else {
+        setAiVoicesDisabledReason(null);
+        setFemaleHostVoice("Aoede");
+        setMaleHostVoice("Charon");
+        setSingleVoice("Charon");
       }
     } catch {
       // ignore transient network errors
@@ -346,50 +450,63 @@ export default function TtsStudio() {
 
     const verifyOnMount = async () => {
       try {
-        const res = await fetch("/api/podcast", { method: "GET" });
-        const data = (await res.json()) as {
+        const [podRes, ttsRes] = await Promise.all([
+          fetch("/api/podcast", { method: "GET" }),
+          fetch("/api/tts", { method: "GET" }),
+        ]);
+        const podData = (await podRes.json()) as {
           available?: boolean;
           code?: PodcastErrorCode;
           blockedUntil?: number;
         };
+        const ttsData = (await ttsRes.json()) as {
+          geminiVoicesAvailable?: boolean;
+          code?: TtsErrorCode;
+          blockedUntil?: number;
+        };
         if (cancelled) return;
 
-        // Check localStorage cooldown after async boundary
-        let savedBlockedUntil = 0;
+        let savedPodBlocked = 0;
+        let savedVoiceBlocked = 0;
         try {
-          savedBlockedUntil = Number(
+          savedPodBlocked = Number(
             window.localStorage.getItem(PODCAST_COOLDOWN_STORAGE_KEY) || "0"
+          );
+          savedVoiceBlocked = Number(
+            window.localStorage.getItem(AI_VOICE_COOLDOWN_STORAGE_KEY) || "0"
           );
         } catch {
           // ignore
         }
 
-        if (data.available === false) {
-          if (data.code === "NO_API_KEY") {
+        // Podcast status
+        if (podData.available === false) {
+          if (podData.code === "NO_API_KEY") {
             applyPodcastDisabled("API Anahtarı Eklenmedi", undefined, false);
-            return;
-          }
-          if (data.code === "QUOTA_EXCEEDED") {
+          } else if (podData.code === "QUOTA_EXCEEDED") {
             applyPodcastDisabled(
               "Ücretsiz Limit Doldu",
-              data.blockedUntil,
+              podData.blockedUntil,
               true
             );
-            return;
           }
+        } else if (savedPodBlocked > Date.now()) {
+          applyPodcastDisabled("Ücretsiz Limit Doldu", savedPodBlocked, true);
         }
 
-        if (savedBlockedUntil > Date.now()) {
-          applyPodcastDisabled("Ücretsiz Limit Doldu", savedBlockedUntil, true);
-        } else if (savedBlockedUntil > 0) {
-          try {
-            window.localStorage.removeItem(PODCAST_COOLDOWN_STORAGE_KEY);
-          } catch {
-            // ignore
-          }
+        // Gemini AI TTS voice status
+        if (ttsData.geminiVoicesAvailable === false) {
+          applyAiVoicesDisabled(
+            ttsData.code === "NO_API_KEY"
+              ? "API Anahtarı Yok"
+              : "AI Ses Kotası Doldu",
+            ttsData.blockedUntil
+          );
+        } else if (savedVoiceBlocked > Date.now()) {
+          applyAiVoicesDisabled("AI Ses Kotası Doldu", savedVoiceBlocked);
         }
       } catch {
-        // Keep default state on transient offline check
+        // Keep defaults on transient offline check
       }
     };
 
@@ -434,11 +551,20 @@ export default function TtsStudio() {
           voice: targetVoice,
           rate: selectedSpeed.rate,
           pitch: selectedTone.pitch,
+          tone: selectedTone.toneKey,
         }),
       });
 
       if (!res.ok) {
-        throw new Error("Ses önizlemesi alınamadı.");
+        const errBody = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          code?: TtsErrorCode;
+          blockedUntil?: number;
+        };
+        if (errBody.code === "TTS_QUOTA_EXCEEDED") {
+          applyAiVoicesDisabled("AI Ses Kotası Doldu", errBody.blockedUntil);
+        }
+        throw new Error(errBody.error || "Ses önizlemesi alınamadı.");
       }
 
       const buf = await res.arrayBuffer();
@@ -450,12 +576,8 @@ export default function TtsStudio() {
       previewAudioRef.current = audio;
       setPreviewingVoice(targetVoice);
 
-      audio.onended = () => {
-        stopPreviewAudio();
-      };
-      audio.onerror = () => {
-        stopPreviewAudio();
-      };
+      audio.onended = () => stopPreviewAudio();
+      audio.onerror = () => stopPreviewAudio();
 
       await audio.play();
     } catch (err) {
@@ -612,6 +734,43 @@ export default function TtsStudio() {
     }
   };
 
+  const synthesizeTurnListWithEdgeFallback = async (
+    turns: PodcastTurn[],
+    femaleFallbackVoice: VoiceId,
+    maleFallbackVoice: VoiceId,
+    controller: AbortController,
+    onStepDone?: () => void
+  ): Promise<ArrayBuffer[]> => {
+    const ordered: ArrayBuffer[] = [];
+    for (let i = 0; i < turns.length; i++) {
+      if (controller.signal.aborted) break;
+      const turn = turns[i];
+      const v =
+        turn.speaker === "female" ? femaleFallbackVoice : maleFallbackVoice;
+      const ttsRes = await fetch("/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: turn.text,
+          voice: v,
+          rate: selectedSpeed.rate,
+          pitch: selectedTone.pitch,
+          tone: selectedTone.toneKey,
+        }),
+        signal: controller.signal,
+      });
+      if (!ttsRes.ok) {
+        const errBody = (await ttsRes.json().catch(() => ({}))) as {
+          error?: string;
+        };
+        throw new Error(errBody.error || "Yedek seslendirme başarısız oldu.");
+      }
+      ordered.push(await ttsRes.arrayBuffer());
+      onStepDone?.();
+    }
+    return ordered;
+  };
+
   const handleGeneratePodcast = async (controller: AbortController) => {
     const cleanedSource = podcastClean
       ? cleanForPodcastListening(sourceText)
@@ -624,7 +783,7 @@ export default function TtsStudio() {
     const femaleOpt =
       VOICE_OPTIONS.find((v) => v.id === femaleHostVoice) ?? VOICE_OPTIONS[0];
     const maleOpt =
-      VOICE_OPTIONS.find((v) => v.id === maleHostVoice) ?? VOICE_OPTIONS[3];
+      VOICE_OPTIONS.find((v) => v.id === maleHostVoice) ?? VOICE_OPTIONS[4];
 
     const partsCount =
       podcastLength === "detailed" && cleanedSource.length > 10_000 ? 2 : 1;
@@ -639,7 +798,7 @@ export default function TtsStudio() {
       setProcessStatus(
         sections.length > 1
           ? `Podcast senaryosu yazılıyor (Bölüm ${p + 1}/${sections.length})...`
-          : `${femaleOpt.name} & ${maleOpt.name} için podcast senaryosu yazılıyor...`
+          : `${femaleOpt.name} & ${maleOpt.name} için podcast diyaloğu yazılıyor...`
       );
 
       const res = await fetch("/api/podcast", {
@@ -693,31 +852,88 @@ export default function TtsStudio() {
       text: t.text,
     }));
     setPodcastTurnsOutput(labeledTurns);
-    setTotalChunks(allTurns.length);
-    setCompletedChunks(0);
 
-    // Synthesize dialogue turns in exact order with gentle concurrency (3)
-    const orderedBuffers: Array<ArrayBuffer | null> = new Array(
-      allTurns.length
-    ).fill(null);
-    let nextIndex = 0;
-    let finishedCount = 0;
-    const concurrency = Math.min(3, allTurns.length);
+    const useGeminiMultiSpeaker =
+      femaleOpt.engine === "gemini" &&
+      maleOpt.engine === "gemini" &&
+      !aiVoicesDisabledReason;
 
-    const worker = async () => {
-      while (true) {
-        if (controller.signal.aborted) return;
-        const currentIdx = nextIndex++;
-        if (currentIdx >= allTurns.length) return;
+    const audioParts: ArrayBuffer[] = [];
 
-        const turn = allTurns[currentIdx];
+    if (useGeminiMultiSpeaker) {
+      // Group dialogue into multi-speaker batches of 8 turns (~2-3 calls total for a full podcast!)
+      const turnBatches = chunkArray(allTurns, 8);
+      setTotalChunks(turnBatches.length);
+      setCompletedChunks(0);
+
+      for (let b = 0; b < turnBatches.length; b++) {
+        if (controller.signal.aborted) break;
+
+        setProcessStatus(
+          `AI İnsan Sesleri kaydediliyor (${femaleOpt.name} & ${maleOpt.name}) — Sahne ${b + 1} / ${turnBatches.length}...`
+        );
+
+        const ttsRes = await fetch("/api/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            turns: turnBatches[b],
+            femaleVoice: femaleOpt.id,
+            maleVoice: maleOpt.id,
+            rate: selectedSpeed.rate,
+            tone: selectedTone.toneKey,
+          }),
+          signal: controller.signal,
+        });
+
+        if (!ttsRes.ok) {
+          const errBody = (await ttsRes.json().catch(() => ({}))) as {
+            error?: string;
+            code?: TtsErrorCode;
+            blockedUntil?: number;
+          };
+
+          // Seamless automatic fallback to unlimited Turkish voices if Gemini TTS quota hits 429!
+          if (errBody.code === "TTS_QUOTA_EXCEEDED") {
+            applyAiVoicesDisabled("AI Ses Kotası Doldu", errBody.blockedUntil);
+            const remainingTurns = turnBatches.slice(b).flat();
+            setProcessStatus(
+              "AI ses kotası doldu; kalan kısımlar sınırsız Türkçe seslerle tamamlanıyor..."
+            );
+            const fallbackBuffers = await synthesizeTurnListWithEdgeFallback(
+              remainingTurns,
+              "tr-TR-EmelNeural",
+              "tr-TR-AhmetNeural",
+              controller
+            );
+            audioParts.push(...fallbackBuffers);
+            setCompletedChunks(turnBatches.length);
+            break;
+          }
+
+          throw new Error(
+            errBody.error || `Podcast ses kaydı başarısız oldu (Sahne ${b + 1}).`
+          );
+        }
+
+        audioParts.push(await ttsRes.arrayBuffer());
+        setCompletedChunks(b + 1);
+      }
+    } else {
+      // One or both selected voices are Edge TTS (or AI voices are disabled)
+      setTotalChunks(allTurns.length);
+      setCompletedChunks(0);
+
+      for (let i = 0; i < allTurns.length; i++) {
+        if (controller.signal.aborted) break;
+        const turn = allTurns[i];
         const targetVoice =
           turn.speaker === "female" ? femaleHostVoice : maleHostVoice;
         const speakerLabel =
           turn.speaker === "female" ? femaleOpt.name : maleOpt.name;
 
         setProcessStatus(
-          `Diyalog seslendiriliyor (${speakerLabel}): ${finishedCount + 1} / ${allTurns.length}`
+          `Diyalog seslendiriliyor (${speakerLabel}): ${i + 1} / ${allTurns.length}`
         );
 
         const ttsRes = await fetch("/api/tts", {
@@ -728,6 +944,7 @@ export default function TtsStudio() {
             voice: targetVoice,
             rate: selectedSpeed.rate,
             pitch: selectedTone.pitch,
+            tone: selectedTone.toneKey,
           }),
           signal: controller.signal,
         });
@@ -737,46 +954,17 @@ export default function TtsStudio() {
             error?: string;
           };
           throw new Error(
-            errBody.error ||
-              `Diyalog seslendirmesi başarısız oldu (Satır ${currentIdx + 1}).`
+            errBody.error || `Seslendirme başarısız oldu (Satır ${i + 1}).`
           );
         }
 
-        orderedBuffers[currentIdx] = await ttsRes.arrayBuffer();
-        finishedCount++;
-        setCompletedChunks(finishedCount);
-        setProcessStatus(
-          `Diyalog seslendiriliyor: ${finishedCount} / ${allTurns.length}`
-        );
+        audioParts.push(await ttsRes.arrayBuffer());
+        setCompletedChunks(i + 1);
       }
-    };
-
-    try {
-      await Promise.all(Array.from({ length: concurrency }, () => worker()));
-    } catch (err) {
-      // Attach any contiguous completed prefix so user can still listen to partial podcast
-      const contiguousPrefix: ArrayBuffer[] = [];
-      for (const buf of orderedBuffers) {
-        if (!buf) break;
-        contiguousPrefix.push(buf);
-      }
-      if (contiguousPrefix.length > 0) {
-        const mergedBlob = new Blob(contiguousPrefix, { type: "audio/mpeg" });
-        const url = URL.createObjectURL(mergedBlob);
-        setAudioUrl(url);
-        setAudioSize(mergedBlob.size);
-        setAudioFileName("kismi-podcast.mp3");
-        setIsPartialAudio(true);
-      }
-      throw err;
     }
 
-    const completedBuffers = orderedBuffers.filter(
-      (b): b is ArrayBuffer => b !== null
-    );
-
-    if (completedBuffers.length > 0) {
-      const mergedBlob = new Blob(completedBuffers, { type: "audio/mpeg" });
+    if (audioParts.length > 0) {
+      const mergedBlob = new Blob(audioParts, { type: "audio/mpeg" });
       const url = URL.createObjectURL(mergedBlob);
       const baseName = buildAudioBaseName(docMeta, sourceText, generatedTitle);
       setAudioUrl(url);
@@ -784,7 +972,7 @@ export default function TtsStudio() {
       setAudioFileName(
         `${baseName}-podcast-${femaleOpt.shortSlug}-${maleOpt.shortSlug}.mp3`
       );
-      setIsPartialAudio(completedBuffers.length < allTurns.length);
+      setIsPartialAudio(controller.signal.aborted);
     }
   };
 
@@ -836,7 +1024,11 @@ export default function TtsStudio() {
     }
 
     // Single-voice verbatim mode (en-to-tr or tr-direct)
-    const chunks = splitIntoChunks(sourceText, 1400, podcastClean);
+    const chunks = splitIntoChunks(
+      sourceText,
+      chunkSizeForSingleMode,
+      podcastClean
+    );
     if (chunks.length === 0) {
       setIsProcessing(false);
       setErrorMessage("Seslendirilecek geçerli metin bulunamadı.");
@@ -846,6 +1038,7 @@ export default function TtsStudio() {
     setTotalChunks(chunks.length);
     const audioParts: ArrayBuffer[] = [];
     const translatedParts: string[] = [];
+    let activeVoiceForRun: VoiceId = singleVoice;
 
     try {
       for (let i = 0; i < chunks.length; i++) {
@@ -883,17 +1076,18 @@ export default function TtsStudio() {
         if (controller.signal.aborted) break;
 
         setProcessStatus(
-          `Parça ${i + 1} / ${chunks.length} seslendiriliyor (96 kbps HD)...`
+          `Parça ${i + 1} / ${chunks.length} seslendiriliyor...`
         );
 
-        const ttsRes = await fetch("/api/tts", {
+        let ttsRes = await fetch("/api/tts", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             text: textForTts,
-            voice: singleVoice,
+            voice: activeVoiceForRun,
             rate: selectedSpeed.rate,
             pitch: selectedTone.pitch,
+            tone: selectedTone.toneKey,
           }),
           signal: controller.signal,
         });
@@ -901,10 +1095,39 @@ export default function TtsStudio() {
         if (!ttsRes.ok) {
           const errBody = (await ttsRes.json().catch(() => ({}))) as {
             error?: string;
+            code?: TtsErrorCode;
+            blockedUntil?: number;
           };
-          throw new Error(
-            errBody.error || `Seslendirme başarısız oldu (Parça ${i + 1}).`
-          );
+
+          if (errBody.code === "TTS_QUOTA_EXCEEDED") {
+            applyAiVoicesDisabled("AI Ses Kotası Doldu", errBody.blockedUntil);
+            const fallbackEdge: VoiceId =
+              singleVoiceMeta.gender === "female"
+                ? "tr-TR-EmelNeural"
+                : "tr-TR-AhmetNeural";
+            activeVoiceForRun = fallbackEdge;
+
+            ttsRes = await fetch("/api/tts", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                text: textForTts,
+                voice: fallbackEdge,
+                rate: selectedSpeed.rate,
+                pitch: selectedTone.pitch,
+                tone: selectedTone.toneKey,
+              }),
+              signal: controller.signal,
+            });
+          } else {
+            throw new Error(
+              errBody.error || `Seslendirme başarısız oldu (Parça ${i + 1}).`
+            );
+          }
+        }
+
+        if (!ttsRes.ok) {
+          throw new Error(`Seslendirme başarısız oldu (Parça ${i + 1}).`);
         }
 
         const audioBuffer = await ttsRes.arrayBuffer();
@@ -917,7 +1140,8 @@ export default function TtsStudio() {
         const url = URL.createObjectURL(mergedBlob);
         const baseName = buildAudioBaseName(docMeta, sourceText);
         const voiceShort =
-          VOICE_OPTIONS.find((v) => v.id === singleVoice)?.shortSlug ?? "ses";
+          VOICE_OPTIONS.find((v) => v.id === activeVoiceForRun)?.shortSlug ??
+          "ses";
         const rangeSuffix =
           docMeta?.kind === "pdf" &&
           docMeta.numPages &&
@@ -993,14 +1217,14 @@ export default function TtsStudio() {
         <header className="mb-6 text-center sm:mb-8">
           <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-3 py-1 text-xs font-medium text-indigo-300">
             <Headphones className="h-3.5 w-3.5" />
-            2 Kişilik Podcast &amp; Sesli Okuyucu · 96 kbps HD
+            Gerçek AI İnsan Sesleri · 2 Kişilik Podcast &amp; MP3
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-white sm:text-4xl">
             Sesli Okuyucu &amp; Podcast
           </h1>
           <p className="mt-2 text-sm text-slate-400 sm:text-base">
-            PDF veya metinleri ister 2 sunuculu doğal Türkçe podcaste dönüştürün,
-            ister birebir çevirip MP3 olarak telefonunuza indirin.
+            PDF veya metinleri gerçek insan sesleriyle 2 sunuculu doğal Türkçe
+            podcaste dönüştürün ya da doğrudan MP3 olarak indirin.
           </p>
         </header>
 
@@ -1057,22 +1281,24 @@ export default function TtsStudio() {
                   <div className="mt-0.5 text-xs text-slate-400">
                     {podcastDisabledReason
                       ? "Ücretsiz kota dolduğu için bu seçenek kapatıldı; aşağıdaki Birebir Seslendirme modlarını sınırsız kullanabilirsiniz."
-                      : "İngilizce veya Türkçe içeriği kadın & erkek iki sunucunun doğal sohbetiyle dinleyin"}
+                      : "İngilizce veya Türkçe içeriği kadın & erkek iki gerçek insan sesinin doğal sohbetiyle dinleyin"}
                   </div>
                 </div>
               </button>
 
-              {podcastDisabledReason && canRetryPodcastCheck && !isProcessing && (
-                <div className="mt-1.5 flex justify-end">
-                  <button
-                    type="button"
-                    onClick={() => void recheckPodcastQuota()}
-                    className="text-[11px] font-medium text-indigo-400 hover:text-indigo-300"
-                  >
-                    Kotayı tekrar kontrol et
-                  </button>
-                </div>
-              )}
+              {(podcastDisabledReason || aiVoicesDisabledReason) &&
+                (canRetryPodcastCheck || Boolean(aiVoicesDisabledReason)) &&
+                !isProcessing && (
+                  <div className="mt-1.5 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => void recheckAllQuotas()}
+                      className="text-[11px] font-medium text-indigo-400 hover:text-indigo-300"
+                    >
+                      Kotayı tekrar kontrol et
+                    </button>
+                  </div>
+                )}
             </div>
 
             {/* Verbatim Modes */}
@@ -1411,7 +1637,9 @@ export default function TtsStudio() {
                   : "3. Ses, Tonlama ve Hız"}
               </label>
               <span className="text-[11px] text-slate-400">
-                ▶ ikonuna dokunarak sesi deneyin
+                {aiVoicesDisabledReason
+                  ? `AI ses kotası doldu — Sınırsız sesler aktif`
+                  : "▶ ikonuna dokunarak sesi deneyin"}
               </span>
             </div>
 
@@ -1432,6 +1660,10 @@ export default function TtsStudio() {
                     {VOICE_OPTIONS.filter(
                       (opt) => opt.gender === genderGroup
                     ).map((opt) => {
+                      const isLocked =
+                        opt.engine === "gemini" &&
+                        Boolean(aiVoicesDisabledReason);
+
                       const isSelected =
                         mode === "podcast-2host"
                           ? genderGroup === "female"
@@ -1443,7 +1675,7 @@ export default function TtsStudio() {
                       const isPlayingPrev = previewingVoice === opt.id;
 
                       const selectThisVoice = () => {
-                        if (isProcessing) return;
+                        if (isProcessing || isLocked) return;
                         if (mode === "podcast-2host") {
                           if (genderGroup === "female") {
                             setFemaleHostVoice(opt.id);
@@ -1459,7 +1691,7 @@ export default function TtsStudio() {
                         <div
                           key={opt.id}
                           role="button"
-                          tabIndex={0}
+                          tabIndex={isLocked ? -1 : 0}
                           onClick={selectThisVoice}
                           onKeyDown={(e) => {
                             if (e.key === "Enter" || e.key === " ") {
@@ -1467,10 +1699,12 @@ export default function TtsStudio() {
                               selectThisVoice();
                             }
                           }}
-                          className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-2.5 py-2.5 sm:px-3.5 transition ${
-                            isSelected
-                              ? "border-indigo-500 bg-indigo-500/15 text-white shadow-sm shadow-indigo-500/10"
-                              : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
+                          className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2.5 sm:px-3.5 transition ${
+                            isLocked
+                              ? "cursor-not-allowed border-slate-800/70 bg-slate-950/30 text-slate-600 opacity-55"
+                              : isSelected
+                                ? "cursor-pointer border-indigo-500 bg-indigo-500/15 text-white shadow-sm shadow-indigo-500/10"
+                                : "cursor-pointer border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
                           }`}
                         >
                           <div className="min-w-0">
@@ -1478,11 +1712,17 @@ export default function TtsStudio() {
                               <span className="text-sm font-semibold">
                                 {opt.name}
                               </span>
-                              {opt.badge && (
-                                <span className="rounded-full bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-300">
-                                  {opt.badge}
-                                </span>
-                              )}
+                              <span
+                                className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  isLocked
+                                    ? "bg-amber-500/15 text-amber-300"
+                                    : opt.engine === "gemini"
+                                      ? "bg-emerald-500/20 text-emerald-300"
+                                      : "bg-slate-800 text-slate-400"
+                                }`}
+                              >
+                                {isLocked ? "Kota Doldu" : opt.badge}
+                              </span>
                             </div>
                             <div className="truncate text-[11px] sm:text-xs text-slate-400">
                               {opt.desc}
@@ -1491,13 +1731,15 @@ export default function TtsStudio() {
 
                           <button
                             type="button"
-                            disabled={isProcessing || isLoadingPrev}
+                            disabled={
+                              isProcessing || isLoadingPrev || isLocked
+                            }
                             onClick={(e) => void handleVoicePreview(e, opt.id)}
                             title="Bu sesi önizle"
                             className={`flex h-7 w-7 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-lg border transition ${
                               isPlayingPrev
                                 ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-300"
-                                : "border-slate-700 bg-slate-900 text-slate-300 hover:border-indigo-400 hover:text-white"
+                                : "border-slate-700 bg-slate-900 text-slate-300 hover:border-indigo-400 hover:text-white disabled:opacity-40"
                             }`}
                           >
                             {isLoadingPrev ? (
