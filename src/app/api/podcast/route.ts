@@ -20,7 +20,11 @@ export type PodcastErrorCode =
   | "QUOTA_EXCEEDED"
   | "GENERATION_FAILED";
 
-const GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"] as const;
+const PRIMARY_GEMINI_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.6-flash",
+] as const;
+
 const MAX_SOURCE_CHARS = 180_000;
 
 // In-memory warm-instance cooldown tracker when all models hit 429
@@ -83,17 +87,106 @@ SUNUCULAR:
 6. AKIŞ: ${getPartFlowInstruction(partIndex, totalParts)}`;
 }
 
+/**
+ * Future-proof fallback: if static model IDs ever get retired, discover
+ * active Flash text models available to this API key dynamically.
+ */
+async function discoverAvailableFlashModels(apiKey: string): Promise<string[]> {
+  try {
+    const res = await fetch(
+      "https://generativelanguage.googleapis.com/v1beta/models",
+      {
+        method: "GET",
+        headers: { "x-goog-api-key": apiKey },
+        signal: AbortSignal.timeout(8_000),
+      }
+    );
+    if (!res.ok) return [];
+
+    const data = (await res.json()) as {
+      models?: Array<{
+        name?: string;
+        supportedGenerationMethods?: string[];
+      }>;
+    };
+
+    const candidates = (data.models ?? [])
+      .filter((m) => {
+        const name = (m.name ?? "").toLowerCase();
+        const supportsGenerate =
+          m.supportedGenerationMethods?.includes("generateContent") ?? false;
+        return (
+          supportsGenerate &&
+          name.includes("flash") &&
+          !name.includes("tts") &&
+          !name.includes("image") &&
+          !name.includes("audio") &&
+          !name.includes("embedding")
+        );
+      })
+      .map((m) => (m.name ?? "").replace(/^models\//, ""))
+      .filter(Boolean);
+
+    // Prefer flash-lite / newer version numbers first
+    return candidates.sort((a, b) => b.localeCompare(a)).slice(0, 3);
+  } catch {
+    return [];
+  }
+}
+
 async function callGeminiModel(
   model: string,
   apiKey: string,
   systemPrompt: string,
-  sourceText: string
+  sourceText: string,
+  includeThinkingLevel = true
 ): Promise<PodcastScriptResponse> {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+
+  const generationConfig: Record<string, unknown> = {
+    responseMimeType: "application/json",
+    responseSchema: {
+      type: "OBJECT",
+      properties: {
+        episodeTitle: {
+          type: "STRING",
+          description: "Bölüm için kısa, ilgi çekici Türkçe podcast başlığı",
+        },
+        turns: {
+          type: "ARRAY",
+          items: {
+            type: "OBJECT",
+            properties: {
+              speaker: {
+                type: "STRING",
+                enum: ["female", "male"],
+              },
+              text: {
+                type: "STRING",
+                description:
+                  "Sunucunun söyleyeceği saf Türkçe konuşma metni (markdown veya parantez içi not olmadan)",
+              },
+            },
+            required: ["speaker", "text"],
+          },
+        },
+      },
+      required: ["episodeTitle", "turns"],
+    },
+  };
+
+  if (includeThinkingLevel) {
+    generationConfig.thinkingConfig = {
+      thinkingLevel: "MINIMAL",
+    };
+  }
 
   const response = await fetch(endpoint, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": apiKey,
+    },
     signal: AbortSignal.timeout(52_000),
     body: JSON.stringify({
       systemInstruction: {
@@ -109,47 +202,14 @@ async function callGeminiModel(
           ],
         },
       ],
-      generationConfig: {
-        temperature: 0.8,
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: "OBJECT",
-          properties: {
-            episodeTitle: {
-              type: "STRING",
-              description: "Bölüm için kısa, ilgi çekici Türkçe podcast başlığı",
-            },
-            turns: {
-              type: "ARRAY",
-              items: {
-                type: "OBJECT",
-                properties: {
-                  speaker: {
-                    type: "STRING",
-                    enum: ["female", "male"],
-                  },
-                  text: {
-                    type: "STRING",
-                    description:
-                      "Sunucunun söyleyeceği saf Türkçe konuşma metni (markdown veya parantez içi not olmadan)",
-                  },
-                },
-                required: ["speaker", "text"],
-              },
-            },
-          },
-          required: ["episodeTitle", "turns"],
-        },
-        thinkingConfig: {
-          thinkingBudget: 0,
-        },
-      },
+      generationConfig,
     }),
   });
 
   if (!response.ok) {
     const errText = await response.text().catch(() => "");
     const status = response.status;
+
     if (status === 400 && errText.includes("API_KEY_INVALID")) {
       throw Object.assign(
         new Error(
@@ -158,20 +218,30 @@ async function callGeminiModel(
         { status: 400, code: "INVALID_API_KEY" as PodcastErrorCode }
       );
     }
+
+    // If a model variant doesn't accept thinkingLevel, retry once without thinkingConfig
+    if (status === 400 && includeThinkingLevel && /thinking/i.test(errText)) {
+      return callGeminiModel(model, apiKey, systemPrompt, sourceText, false);
+    }
+
     throw Object.assign(
-      new Error(`Gemini API hatası (HTTP ${status}): ${errText.slice(0, 200)}`),
+      new Error(`Gemini API hatası (HTTP ${status}): ${errText.slice(0, 220)}`),
       { status, rawBody: errText }
     );
   }
 
   const data = (await response.json()) as {
     candidates?: Array<{
-      content?: { parts?: Array<{ text?: string }> };
+      content?: {
+        parts?: Array<{ text?: string; thought?: boolean }>;
+      };
     }>;
   };
 
+  // Filter out internal reasoning/thought parts so only pure JSON output is parsed
   const rawJson = data.candidates?.[0]?.content?.parts
-    ?.map((p) => p.text ?? "")
+    ?.filter((p) => !p.thought)
+    .map((p) => p.text ?? "")
     .join("")
     .trim();
 
@@ -317,55 +387,94 @@ export async function POST(request: Request) {
     let lastError: unknown = null;
     let sawQuota429 = false;
     let isDailyQuota = false;
+    let allReturned404 = true;
 
-    // Try primary model (gemini-2.5-flash), automatically fall back to gemini-2.5-flash-lite on 429/503
-    for (const model of GEMINI_MODELS) {
-      try {
-        const result = await callGeminiModel(
-          model,
-          apiKey,
-          systemPrompt,
-          sourceText
+    const tryModelList = async (
+      models: readonly string[]
+    ): Promise<PodcastScriptResponse | null> => {
+      for (const model of models) {
+        try {
+          const result = await callGeminiModel(
+            model,
+            apiKey,
+            systemPrompt,
+            sourceText
+          );
+          serverQuotaBlockedUntil = 0;
+          allReturned404 = false;
+          return result;
+        } catch (err) {
+          lastError = err;
+          const typedErr = err as {
+            status?: number;
+            code?: PodcastErrorCode;
+            rawBody?: string;
+          };
+
+          if (typedErr?.status !== 404) {
+            allReturned404 = false;
+          }
+
+          if (typedErr?.code === "INVALID_API_KEY") {
+            throw err;
+          }
+
+          if (typedErr?.status === 429) {
+            sawQuota429 = true;
+            if (/PerDay|GenerateRequestsPerDay/i.test(typedErr.rawBody ?? "")) {
+              isDailyQuota = true;
+            }
+            continue;
+          }
+
+          if (
+            typedErr?.status === 404 ||
+            typedErr?.status === 503 ||
+            typedErr?.status === undefined
+          ) {
+            continue;
+          }
+        }
+      }
+      return null;
+    };
+
+    try {
+      let result = await tryModelList(PRIMARY_GEMINI_MODELS);
+
+      // If Google ever renames/retires static model IDs, auto-discover active Flash models
+      if (!result && allReturned404) {
+        const discovered = await discoverAvailableFlashModels(apiKey);
+        const freshModels = discovered.filter(
+          (m) =>
+            !(PRIMARY_GEMINI_MODELS as readonly string[]).includes(m)
         );
-        serverQuotaBlockedUntil = 0;
+        if (freshModels.length > 0) {
+          result = await tryModelList(freshModels);
+        }
+      }
+
+      if (result) {
         return NextResponse.json(result, {
           headers: { "Cache-Control": "no-store" },
         });
-      } catch (err) {
-        lastError = err;
-        const typedErr = err as {
-          status?: number;
-          code?: PodcastErrorCode;
-          rawBody?: string;
-        };
-
-        if (typedErr?.code === "INVALID_API_KEY") {
-          return NextResponse.json(
-            {
-              code: "INVALID_API_KEY" satisfies PodcastErrorCode,
-              error:
-                err instanceof Error ? err.message : "Geçersiz API anahtarı.",
-            },
-            { status: 400 }
-          );
-        }
-
-        if (typedErr?.status === 429) {
-          sawQuota429 = true;
-          if (/PerDay|GenerateRequestsPerDay/i.test(typedErr.rawBody ?? "")) {
-            isDailyQuota = true;
-          }
-          continue;
-        }
-
-        if (typedErr?.status === 503 || typedErr?.status === undefined) {
-          continue;
-        }
       }
+    } catch (err) {
+      const typedErr = err as { code?: PodcastErrorCode };
+      if (typedErr?.code === "INVALID_API_KEY") {
+        return NextResponse.json(
+          {
+            code: "INVALID_API_KEY" satisfies PodcastErrorCode,
+            error:
+              err instanceof Error ? err.message : "Geçersiz API anahtarı.",
+          },
+          { status: 400 }
+        );
+      }
+      lastError = err;
     }
 
     if (sawQuota429) {
-      // Daily quota -> block for 4 hours (or until manually retried); RPM spike -> 90 seconds
       const cooldownMs = isDailyQuota ? 4 * 60 * 60 * 1000 : 90 * 1000;
       const blockedUntil = Date.now() + cooldownMs;
       serverQuotaBlockedUntil = blockedUntil;
