@@ -14,8 +14,17 @@ export interface PodcastScriptResponse {
   turns: PodcastTurn[];
 }
 
+export type PodcastErrorCode =
+  | "NO_API_KEY"
+  | "INVALID_API_KEY"
+  | "QUOTA_EXCEEDED"
+  | "GENERATION_FAILED";
+
 const GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"] as const;
 const MAX_SOURCE_CHARS = 180_000;
+
+// In-memory warm-instance cooldown tracker when all models hit 429
+let serverQuotaBlockedUntil = 0;
 
 function getTurnTargetInstruction(
   length: PodcastLength,
@@ -28,7 +37,6 @@ function getTurnTargetInstruction(
   if (length === "standard") {
     return "Toplam 24 ila 32 konuşma turu (turn) üret. Konunun tüm ana başlıklarını, önemli detaylarını ve örneklerini yaklaşık 7-9 dakikalık doyurucu bir sohbetle ele al.";
   }
-  // detailed (split across parts so Vercel Hobby never times out)
   if (totalParts > 1) {
     return `Bu bölüm ${totalParts} parçalık detaylı podcastin ${partIndex + 1}. parçasıdır. Bu parça için 22 ila 28 konuşma turu (turn) üret ve sana verilen metin bölümünü hiçbir önemli detayı atlamadan derinlemesine konuş.`;
   }
@@ -143,11 +151,16 @@ async function callGeminiModel(
     const errText = await response.text().catch(() => "");
     const status = response.status;
     if (status === 400 && errText.includes("API_KEY_INVALID")) {
-      throw new Error("GEMINI_API_KEY geçersiz görünüyor. Lütfen anahtarı kontrol edin.");
+      throw Object.assign(
+        new Error(
+          "GEMINI_API_KEY geçersiz görünüyor. Lütfen anahtarı kontrol edin."
+        ),
+        { status: 400, code: "INVALID_API_KEY" as PodcastErrorCode }
+      );
     }
     throw Object.assign(
       new Error(`Gemini API hatası (HTTP ${status}): ${errText.slice(0, 200)}`),
-      { status }
+      { status, rawBody: errText }
     );
   }
 
@@ -193,6 +206,41 @@ async function callGeminiModel(
   };
 }
 
+/**
+ * Lightweight availability check so the UI can disable the 2-Host Podcast
+ * option immediately if GEMINI_API_KEY is not configured or currently in quota cooldown.
+ */
+export async function GET() {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    return NextResponse.json(
+      {
+        available: false,
+        code: "NO_API_KEY" satisfies PodcastErrorCode,
+        reason: "GEMINI_API_KEY tanımlı değil",
+      },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  if (Date.now() < serverQuotaBlockedUntil) {
+    return NextResponse.json(
+      {
+        available: false,
+        code: "QUOTA_EXCEEDED" satisfies PodcastErrorCode,
+        blockedUntil: serverQuotaBlockedUntil,
+        reason: "Ücretsiz kullanım limiti doldu",
+      },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  return NextResponse.json(
+    { available: true },
+    { headers: { "Cache-Control": "no-store" } }
+  );
+}
+
 export async function POST(request: Request) {
   try {
     const body = (await request.json()) as {
@@ -208,10 +256,11 @@ export async function POST(request: Request) {
     if (!apiKey) {
       return NextResponse.json(
         {
+          code: "NO_API_KEY" satisfies PodcastErrorCode,
           error:
-            "Sunucuda GEMINI_API_KEY tanımlı değil. Vercel → Settings → Environment Variables bölümüne GEMINI_API_KEY ekleyip yeniden deploy edin.",
+            "Sunucuda GEMINI_API_KEY tanımlı değil; Podcast modu kapatıldı.",
         },
-        { status: 500 }
+        { status: 503 }
       );
     }
 
@@ -266,6 +315,8 @@ export async function POST(request: Request) {
     );
 
     let lastError: unknown = null;
+    let sawQuota429 = false;
+    let isDailyQuota = false;
 
     // Try primary model (gemini-2.5-flash), automatically fall back to gemini-2.5-flash-lite on 429/503
     for (const model of GEMINI_MODELS) {
@@ -276,24 +327,60 @@ export async function POST(request: Request) {
           systemPrompt,
           sourceText
         );
+        serverQuotaBlockedUntil = 0;
         return NextResponse.json(result, {
           headers: { "Cache-Control": "no-store" },
         });
       } catch (err) {
         lastError = err;
-        const status = (err as { status?: number })?.status;
-        // If invalid API key (400), don't bother retrying fallback model
-        if (
-          err instanceof Error &&
-          err.message.includes("GEMINI_API_KEY geçersiz")
-        ) {
-          break;
+        const typedErr = err as {
+          status?: number;
+          code?: PodcastErrorCode;
+          rawBody?: string;
+        };
+
+        if (typedErr?.code === "INVALID_API_KEY") {
+          return NextResponse.json(
+            {
+              code: "INVALID_API_KEY" satisfies PodcastErrorCode,
+              error:
+                err instanceof Error ? err.message : "Geçersiz API anahtarı.",
+            },
+            { status: 400 }
+          );
         }
-        // Retry next model on rate limit / overload / timeout
-        if (status === 429 || status === 503 || status === undefined) {
+
+        if (typedErr?.status === 429) {
+          sawQuota429 = true;
+          if (/PerDay|GenerateRequestsPerDay/i.test(typedErr.rawBody ?? "")) {
+            isDailyQuota = true;
+          }
+          continue;
+        }
+
+        if (typedErr?.status === 503 || typedErr?.status === undefined) {
           continue;
         }
       }
+    }
+
+    if (sawQuota429) {
+      // Daily quota -> block for 4 hours (or until manually retried); RPM spike -> 90 seconds
+      const cooldownMs = isDailyQuota ? 4 * 60 * 60 * 1000 : 90 * 1000;
+      const blockedUntil = Date.now() + cooldownMs;
+      serverQuotaBlockedUntil = blockedUntil;
+
+      return NextResponse.json(
+        {
+          code: "QUOTA_EXCEEDED" satisfies PodcastErrorCode,
+          isDailyQuota,
+          blockedUntil,
+          error: isDailyQuota
+            ? "Günlük ücretsiz Gemini podcast limiti doldu. Podcast seçeneği geçici olarak kapatıldı; Birebir Seslendirme modunu sınırsız kullanmaya devam edebilirsiniz."
+            : "Dakikalık ücretsiz Gemini istek sınırına ulaşıldı. Podcast seçeneği kısa süreliğine kapatıldı; Birebir Seslendirme modunu hemen kullanabilirsiniz.",
+        },
+        { status: 429 }
+      );
     }
 
     throw lastError ?? new Error("Podcast senaryosu üretilemedi.");
@@ -302,6 +389,12 @@ export async function POST(request: Request) {
       error instanceof Error
         ? error.message
         : "Podcast oluşturulurken beklenmeyen bir hata oluştu.";
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json(
+      {
+        code: "GENERATION_FAILED" satisfies PodcastErrorCode,
+        error: message,
+      },
+      { status: 500 }
+    );
   }
 }

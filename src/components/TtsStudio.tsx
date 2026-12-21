@@ -32,6 +32,7 @@ import {
   type PdfMetadata,
 } from "@/lib/pdf-extractor";
 import type {
+  PodcastErrorCode,
   PodcastLength,
   PodcastScriptResponse,
   PodcastTurn,
@@ -128,6 +129,7 @@ const VOICE_OPTIONS: {
 
 const PREVIEW_SAMPLE_TEXT =
   "Merhaba! Bugünkü bölümümüzde bu konuyu birlikte, keyifli bir sohbet havasında konuşacağız.";
+const PODCAST_COOLDOWN_STORAGE_KEY = "tts_podcast_blocked_until";
 
 function slugifyText(input: string, maxLen = 42): string {
   return (
@@ -192,6 +194,11 @@ function splitIntoBalancedSections(text: string, partsCount: number): string[] {
 export default function TtsStudio() {
   const [mode, setMode] = useState<Mode>("podcast-2host");
   const [podcastLength, setPodcastLength] = useState<PodcastLength>("standard");
+  const [podcastDisabledReason, setPodcastDisabledReason] = useState<
+    string | null
+  >(null);
+  const [canRetryPodcastCheck, setCanRetryPodcastCheck] =
+    useState<boolean>(false);
 
   // Single-narrator voice + 2-host voices
   const [singleVoice, setSingleVoice] = useState<VoiceId>("tr-TR-AhmetNeural");
@@ -280,6 +287,115 @@ export default function TtsStudio() {
       if (previewUrlRef.current) {
         URL.revokeObjectURL(previewUrlRef.current);
       }
+    };
+  }, []);
+
+  const applyPodcastDisabled = (
+    reason: string,
+    blockedUntil?: number,
+    allowManualRetry = true
+  ) => {
+    setPodcastDisabledReason(reason);
+    setCanRetryPodcastCheck(allowManualRetry);
+    setMode((prev) => (prev === "podcast-2host" ? "en-to-tr" : prev));
+
+    if (blockedUntil && typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(
+          PODCAST_COOLDOWN_STORAGE_KEY,
+          String(blockedUntil)
+        );
+      } catch {
+        // ignore storage errors
+      }
+    }
+  };
+
+  const recheckPodcastQuota = async () => {
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.removeItem(PODCAST_COOLDOWN_STORAGE_KEY);
+      } catch {
+        // ignore storage errors
+      }
+    }
+    try {
+      const res = await fetch("/api/podcast", { method: "GET" });
+      const data = (await res.json()) as {
+        available?: boolean;
+        code?: PodcastErrorCode;
+        blockedUntil?: number;
+      };
+      if (data.available === false) {
+        if (data.code === "NO_API_KEY") {
+          applyPodcastDisabled("API Anahtarı Eklenmedi", undefined, false);
+        } else if (data.code === "QUOTA_EXCEEDED") {
+          applyPodcastDisabled("Ücretsiz Limit Doldu", data.blockedUntil, true);
+        }
+      } else {
+        setPodcastDisabledReason(null);
+        setCanRetryPodcastCheck(false);
+      }
+    } catch {
+      // ignore transient network errors
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const verifyOnMount = async () => {
+      try {
+        const res = await fetch("/api/podcast", { method: "GET" });
+        const data = (await res.json()) as {
+          available?: boolean;
+          code?: PodcastErrorCode;
+          blockedUntil?: number;
+        };
+        if (cancelled) return;
+
+        // Check localStorage cooldown after async boundary
+        let savedBlockedUntil = 0;
+        try {
+          savedBlockedUntil = Number(
+            window.localStorage.getItem(PODCAST_COOLDOWN_STORAGE_KEY) || "0"
+          );
+        } catch {
+          // ignore
+        }
+
+        if (data.available === false) {
+          if (data.code === "NO_API_KEY") {
+            applyPodcastDisabled("API Anahtarı Eklenmedi", undefined, false);
+            return;
+          }
+          if (data.code === "QUOTA_EXCEEDED") {
+            applyPodcastDisabled(
+              "Ücretsiz Limit Doldu",
+              data.blockedUntil,
+              true
+            );
+            return;
+          }
+        }
+
+        if (savedBlockedUntil > Date.now()) {
+          applyPodcastDisabled("Ücretsiz Limit Doldu", savedBlockedUntil, true);
+        } else if (savedBlockedUntil > 0) {
+          try {
+            window.localStorage.removeItem(PODCAST_COOLDOWN_STORAGE_KEY);
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        // Keep default state on transient offline check
+      }
+    };
+
+    void verifyOnMount();
+    return () => {
+      cancelled = true;
     };
   }, []);
 
@@ -543,7 +659,19 @@ export default function TtsStudio() {
       if (!res.ok) {
         const errBody = (await res.json().catch(() => ({}))) as {
           error?: string;
+          code?: PodcastErrorCode;
+          blockedUntil?: number;
         };
+
+        if (errBody.code === "QUOTA_EXCEEDED") {
+          applyPodcastDisabled("Ücretsiz Limit Doldu", errBody.blockedUntil, true);
+        } else if (
+          errBody.code === "NO_API_KEY" ||
+          errBody.code === "INVALID_API_KEY"
+        ) {
+          applyPodcastDisabled("API Anahtarı Geçersiz/Eksik", undefined, false);
+        }
+
         throw new Error(errBody.error || "Podcast senaryosu oluşturulamadı.");
       }
 
@@ -885,40 +1013,67 @@ export default function TtsStudio() {
             </label>
 
             {/* Featured 2-Host Podcast Card */}
-            <button
-              type="button"
-              disabled={isProcessing}
-              onClick={() => setMode("podcast-2host")}
-              className={`flex w-full items-center gap-3.5 rounded-xl border p-3.5 text-left transition ${
-                mode === "podcast-2host"
-                  ? "border-indigo-500 bg-indigo-500/15 text-white shadow-sm shadow-indigo-500/10"
-                  : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
-              }`}
-            >
-              <div
-                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl ${
-                  mode === "podcast-2host"
-                    ? "bg-indigo-500 text-white"
-                    : "bg-slate-800 text-slate-400"
+            <div className="relative">
+              <button
+                type="button"
+                disabled={isProcessing || Boolean(podcastDisabledReason)}
+                onClick={() => {
+                  if (!podcastDisabledReason) setMode("podcast-2host");
+                }}
+                className={`flex w-full items-center gap-3.5 rounded-xl border p-3.5 text-left transition ${
+                  podcastDisabledReason
+                    ? "cursor-not-allowed border-slate-800/80 bg-slate-950/40 text-slate-500 opacity-65"
+                    : mode === "podcast-2host"
+                      ? "border-indigo-500 bg-indigo-500/15 text-white shadow-sm shadow-indigo-500/10"
+                      : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
                 }`}
               >
-                <Mic2 className="h-5 w-5" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-semibold">
-                    2 Kişilik Podcast (Konuyu Sohbetle Anlat)
-                  </span>
-                  <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
-                    NotebookLM Tarzı
-                  </span>
+                <div
+                  className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl ${
+                    podcastDisabledReason
+                      ? "bg-slate-900 text-slate-600"
+                      : mode === "podcast-2host"
+                        ? "bg-indigo-500 text-white"
+                        : "bg-slate-800 text-slate-400"
+                  }`}
+                >
+                  <Mic2 className="h-5 w-5" />
                 </div>
-                <div className="mt-0.5 text-xs text-slate-400">
-                  İngilizce veya Türkçe içeriği kadın &amp; erkek iki sunucunun
-                  doğal sohbetiyle dinleyin
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold">
+                      2 Kişilik Podcast (Konuyu Sohbetle Anlat)
+                    </span>
+                    {podcastDisabledReason ? (
+                      <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                        {podcastDisabledReason}
+                      </span>
+                    ) : (
+                      <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        NotebookLM Tarzı
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 text-xs text-slate-400">
+                    {podcastDisabledReason
+                      ? "Ücretsiz kota dolduğu için bu seçenek kapatıldı; aşağıdaki Birebir Seslendirme modlarını sınırsız kullanabilirsiniz."
+                      : "İngilizce veya Türkçe içeriği kadın & erkek iki sunucunun doğal sohbetiyle dinleyin"}
+                  </div>
                 </div>
-              </div>
-            </button>
+              </button>
+
+              {podcastDisabledReason && canRetryPodcastCheck && !isProcessing && (
+                <div className="mt-1.5 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => void recheckPodcastQuota()}
+                    className="text-[11px] font-medium text-indigo-400 hover:text-indigo-300"
+                  >
+                    Kotayı tekrar kontrol et
+                  </button>
+                </div>
+              )}
+            </div>
 
             {/* Verbatim Modes */}
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
