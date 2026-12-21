@@ -4,13 +4,11 @@ import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 export const maxDuration = 60;
 
 const ALLOWED_VOICES = new Set([
+  "tr-TR-AhmetNeural",
+  "tr-TR-EmelNeural",
   "en-US-BrianMultilingualNeural",
   "en-US-AvaMultilingualNeural",
-  "de-DE-FlorianMultilingualNeural",
-  "de-DE-SeraphinaMultilingualNeural",
   "en-US-EmmaMultilingualNeural",
-  "tr-TR-EmelNeural",
-  "tr-TR-AhmetNeural",
 ]);
 
 const RATE_REGEX = /^[+-]\d{1,2}%$/;

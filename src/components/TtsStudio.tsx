@@ -32,12 +32,11 @@ import {
 
 type Mode = "en-to-tr" | "tr-direct";
 type VoiceId =
+  | "tr-TR-AhmetNeural"
+  | "tr-TR-EmelNeural"
   | "en-US-BrianMultilingualNeural"
   | "en-US-AvaMultilingualNeural"
-  | "de-DE-FlorianMultilingualNeural"
-  | "de-DE-SeraphinaMultilingualNeural"
-  | "tr-TR-EmelNeural"
-  | "tr-TR-AhmetNeural";
+  | "en-US-EmmaMultilingualNeural";
 
 interface UploadedDocMeta {
   kind: "pdf" | "text";
@@ -68,6 +67,20 @@ const VOICE_OPTIONS: {
   badge?: string;
 }[] = [
   {
+    id: "tr-TR-AhmetNeural",
+    shortSlug: "ahmet",
+    name: "Ahmet",
+    desc: "Erkek · Tam Türkçe Telaffuz",
+    badge: "Anadil TR",
+  },
+  {
+    id: "tr-TR-EmelNeural",
+    shortSlug: "emel",
+    name: "Emel",
+    desc: "Kadın · Tam Türkçe Telaffuz",
+    badge: "Anadil TR",
+  },
+  {
     id: "en-US-BrianMultilingualNeural",
     shortSlug: "brian",
     name: "Brian",
@@ -82,30 +95,11 @@ const VOICE_OPTIONS: {
     badge: "Podcast",
   },
   {
-    id: "de-DE-FlorianMultilingualNeural",
-    shortSlug: "florian",
-    name: "Florian",
-    desc: "Erkek · Tok Belgesel Tonu",
+    id: "en-US-EmmaMultilingualNeural",
+    shortSlug: "emma",
+    name: "Emma",
+    desc: "Kadın · Yumuşak Sohbet Tonu",
     badge: "Podcast",
-  },
-  {
-    id: "de-DE-SeraphinaMultilingualNeural",
-    shortSlug: "seraphina",
-    name: "Seraphina",
-    desc: "Kadın · Vurgulu Hikâye",
-    badge: "Podcast",
-  },
-  {
-    id: "tr-TR-EmelNeural",
-    shortSlug: "emel",
-    name: "Emel",
-    desc: "Kadın · Klasik Türkçe",
-  },
-  {
-    id: "tr-TR-AhmetNeural",
-    shortSlug: "ahmet",
-    name: "Ahmet",
-    desc: "Erkek · Klasik Türkçe",
   },
 ];
 
@@ -143,7 +137,7 @@ function buildAudioBaseName(
 
 export default function TtsStudio() {
   const [mode, setMode] = useState<Mode>("en-to-tr");
-  const [voice, setVoice] = useState<VoiceId>("en-US-BrianMultilingualNeural");
+  const [voice, setVoice] = useState<VoiceId>("tr-TR-AhmetNeural");
   const [speedIndex, setSpeedIndex] = useState<number>(1);
   const [toneIndex, setToneIndex] = useState<number>(0);
   const [podcastClean, setPodcastClean] = useState<boolean>(true);
