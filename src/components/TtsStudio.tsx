@@ -833,6 +833,29 @@ export default function TtsStudio() {
     return ordered;
   };
 
+  const waitWithCountdown = async (
+    seconds: number,
+    signal: AbortSignal,
+    labelPrefix: string
+  ) => {
+    for (let rem = seconds; rem > 0; rem--) {
+      if (signal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      setProcessStatus(
+        `${labelPrefix} (${rem} sn)... Otomatik devam edecek`
+      );
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 1000);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new DOMException("Aborted", "AbortError"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+  };
+
   const handleGeneratePodcast = async (controller: AbortController) => {
     const cleanedSource = podcastClean
       ? cleanForPodcastListening(sourceText)
@@ -847,8 +870,9 @@ export default function TtsStudio() {
     const maleOpt =
       VOICE_OPTIONS.find((v) => v.id === maleHostVoice) ?? VOICE_OPTIONS[4];
 
+    // Since chapters are already sliced to <= 25k-35k chars, send 1 request per chapter
     const partsCount =
-      podcastLength === "detailed" && cleanedSource.length > 10_000 ? 2 : 1;
+      podcastLength === "detailed" && cleanedSource.length > 34_000 ? 2 : 1;
     const sections = splitIntoBalancedSections(cleanedSource, partsCount);
 
     const allTurns: PodcastTurn[] = [];
@@ -857,43 +881,83 @@ export default function TtsStudio() {
     for (let p = 0; p < sections.length; p++) {
       if (controller.signal.aborted) break;
 
-      setProcessStatus(
-        sections.length > 1
-          ? `Podcast senaryosu yazılıyor (Bölüm ${p + 1}/${sections.length})...`
-          : `${femaleOpt.name} & ${maleOpt.name} için podcast diyaloğu yazılıyor...`
-      );
+      const requestPodcastSection = async (isRetryAfterWait: boolean) => {
+        setProcessStatus(
+          sections.length > 1
+            ? `Podcast senaryosu yazılıyor (Bölüm ${p + 1}/${sections.length})...`
+            : `${femaleOpt.name} & ${maleOpt.name} için podcast diyaloğu yazılıyor...`
+        );
 
-      const res = await fetch("/api/podcast", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: sections[p],
-          femaleName: femaleOpt.name,
-          maleName: maleOpt.name,
-          length: podcastLength,
-          partIndex: p,
-          totalParts: sections.length,
-        }),
-        signal: controller.signal,
-      });
+        return fetch("/api/podcast", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: sections[p],
+            femaleName: femaleOpt.name,
+            maleName: maleOpt.name,
+            length: podcastLength,
+            partIndex: p,
+            totalParts: sections.length,
+            isRetryAfterWait,
+          }),
+          signal: controller.signal,
+        });
+      };
+
+      let res = await requestPodcastSection(false);
 
       if (!res.ok) {
-        const errBody = (await res.json().catch(() => ({}))) as {
+        const firstErr = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          code?: PodcastErrorCode;
+          retryAfterSeconds?: number;
+          blockedUntil?: number;
+        };
+
+        if (firstErr.code === "RATE_LIMITED_RPM") {
+          await waitWithCountdown(
+            firstErr.retryAfterSeconds ?? 26,
+            controller.signal,
+            "Dakikalık ücretsiz senaryo hız sınırı bekleniyor"
+          );
+          res = await requestPodcastSection(true);
+        } else {
+          if (firstErr.code === "QUOTA_EXCEEDED") {
+            applyPodcastDisabled(
+              "Ücretsiz Limit Doldu",
+              firstErr.blockedUntil,
+              true
+            );
+          } else if (
+            firstErr.code === "NO_API_KEY" ||
+            firstErr.code === "INVALID_API_KEY"
+          ) {
+            applyPodcastDisabled(
+              "API Anahtarı Geçersiz/Eksik",
+              undefined,
+              false
+            );
+          }
+          throw new Error(
+            firstErr.error || "Podcast senaryosu oluşturulamadı."
+          );
+        }
+      }
+
+      if (!res.ok) {
+        const retryErr = (await res.json().catch(() => ({}))) as {
           error?: string;
           code?: PodcastErrorCode;
           blockedUntil?: number;
         };
-
-        if (errBody.code === "QUOTA_EXCEEDED") {
-          applyPodcastDisabled("Ücretsiz Limit Doldu", errBody.blockedUntil, true);
-        } else if (
-          errBody.code === "NO_API_KEY" ||
-          errBody.code === "INVALID_API_KEY"
-        ) {
-          applyPodcastDisabled("API Anahtarı Geçersiz/Eksik", undefined, false);
+        if (retryErr.code === "QUOTA_EXCEEDED") {
+          applyPodcastDisabled(
+            "Ücretsiz Limit Doldu",
+            retryErr.blockedUntil,
+            true
+          );
         }
-
-        throw new Error(errBody.error || "Podcast senaryosu oluşturulamadı.");
+        throw new Error(retryErr.error || "Podcast senaryosu oluşturulamadı.");
       }
 
       const data = (await res.json()) as PodcastScriptResponse;
@@ -923,59 +987,90 @@ export default function TtsStudio() {
     const audioParts: ArrayBuffer[] = [];
 
     if (useGeminiMultiSpeaker) {
-      // Group dialogue into multi-speaker batches of 8 turns (~2-3 calls total for a full podcast!)
-      const turnBatches = chunkArray(allTurns, 8);
+      // Group dialogue into 16-turn multi-speaker scenes (~1-2 requests total per chapter!)
+      const turnBatches = chunkArray(allTurns, 16);
       setTotalChunks(turnBatches.length);
       setCompletedChunks(0);
 
       for (let b = 0; b < turnBatches.length; b++) {
         if (controller.signal.aborted) break;
 
-        setProcessStatus(
-          `AI İnsan Sesleri kaydediliyor (${femaleOpt.name} & ${maleOpt.name}) — Sahne ${b + 1} / ${turnBatches.length}...`
-        );
+        const sendMultiSpeakerBatch = async (isRetryAfterWait: boolean) => {
+          setProcessStatus(
+            `AI İnsan Sesleri kaydediliyor (${femaleOpt.name} & ${maleOpt.name}) — Sahne ${b + 1} / ${turnBatches.length}...`
+          );
 
-        const ttsRes = await fetch("/api/tts", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            turns: turnBatches[b],
-            femaleVoice: femaleOpt.id,
-            maleVoice: maleOpt.id,
-            rate: selectedSpeed.rate,
-            tone: selectedTone.toneKey,
-          }),
-          signal: controller.signal,
-        });
+          return fetch("/api/tts", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              turns: turnBatches[b],
+              femaleVoice: femaleOpt.id,
+              maleVoice: maleOpt.id,
+              rate: selectedSpeed.rate,
+              tone: selectedTone.toneKey,
+              isRetryAfterWait,
+            }),
+            signal: controller.signal,
+          });
+        };
+
+        let ttsRes = await sendMultiSpeakerBatch(false);
 
         if (!ttsRes.ok) {
-          const errBody = (await ttsRes.json().catch(() => ({}))) as {
+          let errBody = (await ttsRes.json().catch(() => ({}))) as {
             error?: string;
             code?: TtsErrorCode;
+            retryAfterSeconds?: number;
             blockedUntil?: number;
           };
 
-          // Seamless automatic fallback to unlimited Turkish voices if Gemini TTS quota hits 429!
-          if (errBody.code === "TTS_QUOTA_EXCEEDED") {
-            applyAiVoicesDisabled("AI Ses Kotası Doldu", errBody.blockedUntil);
-            const remainingTurns = turnBatches.slice(b).flat();
-            setProcessStatus(
-              "AI ses kotası doldu; kalan kısımlar sınırsız Türkçe seslerle tamamlanıyor..."
+          if (errBody.code === "TTS_RATE_LIMITED_RPM") {
+            await waitWithCountdown(
+              errBody.retryAfterSeconds ?? 26,
+              controller.signal,
+              "Dakikalık ücretsiz AI ses sınırı bekleniyor"
             );
-            const fallbackBuffers = await synthesizeTurnListWithEdgeFallback(
-              remainingTurns,
-              "tr-TR-EmelNeural",
-              "tr-TR-AhmetNeural",
-              controller
-            );
-            audioParts.push(...fallbackBuffers);
-            setCompletedChunks(turnBatches.length);
-            break;
+            ttsRes = await sendMultiSpeakerBatch(true);
+            if (!ttsRes.ok) {
+              errBody = (await ttsRes.json().catch(() => ({}))) as {
+                error?: string;
+                code?: TtsErrorCode;
+                blockedUntil?: number;
+              };
+            }
           }
 
-          throw new Error(
-            errBody.error || `Podcast ses kaydı başarısız oldu (Sahne ${b + 1}).`
-          );
+          if (!ttsRes.ok) {
+            // Seamless automatic fallback to unlimited Turkish voices if daily Gemini TTS quota is exhausted!
+            if (
+              errBody.code === "TTS_QUOTA_EXCEEDED" ||
+              errBody.code === "TTS_RATE_LIMITED_RPM"
+            ) {
+              applyAiVoicesDisabled(
+                "AI Ses Kotası Doldu",
+                errBody.blockedUntil
+              );
+              const remainingTurns = turnBatches.slice(b).flat();
+              setProcessStatus(
+                "Günlük AI ses kotası doldu; kalan kısımlar sınırsız Türkçe seslerle tamamlanıyor..."
+              );
+              const fallbackBuffers = await synthesizeTurnListWithEdgeFallback(
+                remainingTurns,
+                "tr-TR-EmelNeural",
+                "tr-TR-AhmetNeural",
+                controller
+              );
+              audioParts.push(...fallbackBuffers);
+              setCompletedChunks(turnBatches.length);
+              break;
+            }
+
+            throw new Error(
+              errBody.error ||
+                `Podcast ses kaydı başarısız oldu (Sahne ${b + 1}).`
+            );
+          }
         }
 
         audioParts.push(await ttsRes.arrayBuffer());
@@ -1182,36 +1277,73 @@ export default function TtsStudio() {
         });
 
         if (!ttsRes.ok) {
-          const errBody = (await ttsRes.json().catch(() => ({}))) as {
+          let errBody = (await ttsRes.json().catch(() => ({}))) as {
             error?: string;
             code?: TtsErrorCode;
+            retryAfterSeconds?: number;
             blockedUntil?: number;
           };
 
-          if (errBody.code === "TTS_QUOTA_EXCEEDED") {
-            applyAiVoicesDisabled("AI Ses Kotası Doldu", errBody.blockedUntil);
-            const fallbackEdge: VoiceId =
-              singleVoiceMeta.gender === "female"
-                ? "tr-TR-EmelNeural"
-                : "tr-TR-AhmetNeural";
-            activeVoiceForRun = fallbackEdge;
-
+          if (errBody.code === "TTS_RATE_LIMITED_RPM") {
+            await waitWithCountdown(
+              errBody.retryAfterSeconds ?? 26,
+              controller.signal,
+              "Dakikalık ücretsiz AI ses sınırı bekleniyor"
+            );
             ttsRes = await fetch("/api/tts", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 text: textForTts,
-                voice: fallbackEdge,
+                voice: activeVoiceForRun,
                 rate: selectedSpeed.rate,
                 pitch: selectedTone.pitch,
                 tone: selectedTone.toneKey,
+                isRetryAfterWait: true,
               }),
               signal: controller.signal,
             });
-          } else {
-            throw new Error(
-              errBody.error || `Seslendirme başarısız oldu (Parça ${i + 1}).`
-            );
+            if (!ttsRes.ok) {
+              errBody = (await ttsRes.json().catch(() => ({}))) as {
+                error?: string;
+                code?: TtsErrorCode;
+                blockedUntil?: number;
+              };
+            }
+          }
+
+          if (!ttsRes.ok) {
+            if (
+              errBody.code === "TTS_QUOTA_EXCEEDED" ||
+              errBody.code === "TTS_RATE_LIMITED_RPM"
+            ) {
+              applyAiVoicesDisabled(
+                "AI Ses Kotası Doldu",
+                errBody.blockedUntil
+              );
+              const fallbackEdge: VoiceId =
+                singleVoiceMeta.gender === "female"
+                  ? "tr-TR-EmelNeural"
+                  : "tr-TR-AhmetNeural";
+              activeVoiceForRun = fallbackEdge;
+
+              ttsRes = await fetch("/api/tts", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  text: textForTts,
+                  voice: fallbackEdge,
+                  rate: selectedSpeed.rate,
+                  pitch: selectedTone.pitch,
+                  tone: selectedTone.toneKey,
+                }),
+                signal: controller.signal,
+              });
+            } else {
+              throw new Error(
+                errBody.error || `Seslendirme başarısız oldu (Parça ${i + 1}).`
+              );
+            }
           }
         }
 

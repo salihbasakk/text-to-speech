@@ -8,6 +8,7 @@ export const maxDuration = 60;
 export type TtsErrorCode =
   | "NO_API_KEY"
   | "INVALID_API_KEY"
+  | "TTS_RATE_LIMITED_RPM"
   | "TTS_QUOTA_EXCEEDED"
   | "TTS_FAILED";
 
@@ -30,9 +31,29 @@ const PRIMARY_GEMINI_TTS_MODELS = [
 const RATE_REGEX = /^[+-]\d{1,2}%$/;
 const PITCH_REGEX = /^[+-]\d{1,2}Hz$/;
 const MAX_SINGLE_TEXT_LENGTH = 4500;
-const MAX_BATCH_TURNS = 12;
+const MAX_BATCH_TURNS = 20;
 
-let serverTtsQuotaBlockedUntil = 0;
+let serverDailyTtsBlockedUntil = 0;
+let ttsRoundRobinCounter = 0;
+
+function getApiKeys(): string[] {
+  const raw = process.env.GEMINI_API_KEY ?? "";
+  return raw
+    .split(",")
+    .map((k) => k.trim())
+    .filter(Boolean);
+}
+
+function isRateLimitError(status?: number, text?: string): boolean {
+  if (status === 429) return true;
+  return /429|rate.?limit|RESOURCE_EXHAUSTED|quota|too many requests|set up billing/i.test(
+    text ?? ""
+  );
+}
+
+function isDailyQuotaExhausted(text?: string): boolean {
+  return /PerDay|GenerateRequestsPerDay|daily/i.test(text ?? "");
+}
 
 function sanitizeForEdgeTts(input: string): string {
   return input
@@ -181,8 +202,10 @@ async function callGeminiSingleTts(
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    // Fallback for older TTS models that don't accept speechMetadata on Part
-    if (useSpeechMetadata && /speechMetadata|speech_metadata|Unknown name/i.test(msg)) {
+    if (
+      useSpeechMetadata &&
+      /speechMetadata|speech_metadata|Unknown name/i.test(msg)
+    ) {
       return callGeminiSingleTts(ai, model, text, voiceName, stylePrompt, false);
     }
     throw err;
@@ -281,109 +304,145 @@ async function callGeminiMultiSpeakerTts(
 }
 
 async function runWithGeminiTtsFallback(
-  apiKey: string,
+  apiKeys: string[],
+  isRetryAfterWait: boolean,
   runner: (ai: GoogleGenAI, model: string) => Promise<Buffer>
 ): Promise<Response> {
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: { apiVersion: "v1beta" },
-  });
-
   let lastError: unknown = null;
-  let sawQuota429 = false;
-  let isDailyQuota = false;
+  let sawRateLimit = false;
+  let sawExplicitDailyQuota = false;
   let allReturned404 = true;
 
-  const tryModels = async (models: readonly string[]): Promise<Buffer | null> => {
-    for (const model of models) {
-      try {
-        const mp3 = await runner(ai, model);
-        serverTtsQuotaBlockedUntil = 0;
-        allReturned404 = false;
-        return mp3;
-      } catch (err) {
-        lastError = err;
-        const msg = err instanceof Error ? err.message : String(err);
-        const status = (err as { status?: number })?.status;
+  // Alternate starting model AND starting API key across requests to double free RPM/RPD capacity!
+  const turnTick = ttsRoundRobinCounter++;
+  const startModelIdx = turnTick % PRIMARY_GEMINI_TTS_MODELS.length;
+  const orderedModels = [
+    ...PRIMARY_GEMINI_TTS_MODELS.slice(startModelIdx),
+    ...PRIMARY_GEMINI_TTS_MODELS.slice(0, startModelIdx),
+  ];
 
-        const is404 = status === 404 || /404|not found|no longer available/i.test(msg);
-        const is429 =
-          status === 429 || /429|RESOURCE_EXHAUSTED|quota/i.test(msg);
-        const isInvalidKey = /API_KEY_INVALID|API key not valid/i.test(msg);
+  const startKeyIdx = turnTick % apiKeys.length;
+  const orderedKeys = [
+    ...apiKeys.slice(startKeyIdx),
+    ...apiKeys.slice(0, startKeyIdx),
+  ];
 
-        if (!is404) {
+  for (const apiKey of orderedKeys) {
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { apiVersion: "v1beta" },
+    });
+
+    const tryModels = async (
+      models: readonly string[]
+    ): Promise<Buffer | null> => {
+      for (const model of models) {
+        try {
+          const mp3 = await runner(ai, model);
+          serverDailyTtsBlockedUntil = 0;
           allReturned404 = false;
-        }
-        if (isInvalidKey) {
-          throw Object.assign(
-            new Error("GEMINI_API_KEY geçersiz görünüyor."),
-            { code: "INVALID_API_KEY" as TtsErrorCode }
-          );
-        }
-        if (is429) {
-          sawQuota429 = true;
-          if (/PerDay|GenerateRequestsPerDay/i.test(msg)) {
-            isDailyQuota = true;
+          return mp3;
+        } catch (err) {
+          lastError = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const status = (err as { status?: number })?.status;
+
+          const is404 =
+            status === 404 || /404|not found|no longer available/i.test(msg);
+          const isRateLimited = isRateLimitError(status, msg);
+          const isInvalidKey = /API_KEY_INVALID|API key not valid/i.test(msg);
+
+          if (!is404) {
+            allReturned404 = false;
           }
-          continue;
-        }
-        if (is404 || status === 503 || /503|UNAVAILABLE|overloaded/i.test(msg)) {
-          continue;
+          if (isInvalidKey) {
+            throw Object.assign(
+              new Error("GEMINI_API_KEY geçersiz görünüyor."),
+              { code: "INVALID_API_KEY" as TtsErrorCode }
+            );
+          }
+          if (isRateLimited) {
+            sawRateLimit = true;
+            if (isDailyQuotaExhausted(msg)) {
+              sawExplicitDailyQuota = true;
+            }
+            continue;
+          }
+          if (
+            is404 ||
+            status === 503 ||
+            /503|UNAVAILABLE|overloaded/i.test(msg)
+          ) {
+            continue;
+          }
         }
       }
-    }
-    return null;
-  };
+      return null;
+    };
 
-  try {
-    let mp3Buffer = await tryModels(PRIMARY_GEMINI_TTS_MODELS);
+    try {
+      let mp3Buffer = await tryModels(orderedModels);
 
-    if (!mp3Buffer && allReturned404) {
-      const discovered = await discoverGeminiTtsModels(apiKey);
-      const fresh = discovered.filter(
-        (m) => !(PRIMARY_GEMINI_TTS_MODELS as readonly string[]).includes(m)
-      );
-      if (fresh.length > 0) {
-        mp3Buffer = await tryModels(fresh);
+      if (!mp3Buffer && allReturned404) {
+        const discovered = await discoverGeminiTtsModels(apiKey);
+        const fresh = discovered.filter(
+          (m) => !(PRIMARY_GEMINI_TTS_MODELS as readonly string[]).includes(m)
+        );
+        if (fresh.length > 0) {
+          mp3Buffer = await tryModels(fresh);
+        }
       }
-    }
 
-    if (mp3Buffer) {
-      return new Response(new Uint8Array(mp3Buffer), {
-        status: 200,
-        headers: {
-          "Content-Type": "audio/mpeg",
-          "Content-Length": String(mp3Buffer.length),
-          "Cache-Control": "no-store",
-        },
-      });
+      if (mp3Buffer) {
+        return new Response(new Uint8Array(mp3Buffer), {
+          status: 200,
+          headers: {
+            "Content-Type": "audio/mpeg",
+            "Content-Length": String(mp3Buffer.length),
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+    } catch (err) {
+      const typed = err as { code?: TtsErrorCode };
+      if (typed?.code === "INVALID_API_KEY" && apiKeys.length === 1) {
+        return NextResponse.json(
+          {
+            code: "INVALID_API_KEY" satisfies TtsErrorCode,
+            error: "GEMINI_API_KEY geçersiz görünüyor.",
+          },
+          { status: 400 }
+        );
+      }
+      lastError = err;
     }
-  } catch (err) {
-    const typed = err as { code?: TtsErrorCode };
-    if (typed?.code === "INVALID_API_KEY") {
-      return NextResponse.json(
-        {
-          code: "INVALID_API_KEY" satisfies TtsErrorCode,
-          error: "GEMINI_API_KEY geçersiz görünüyor.",
-        },
-        { status: 400 }
-      );
-    }
-    lastError = err;
   }
 
-  if (sawQuota429) {
-    const cooldownMs = isDailyQuota ? 4 * 60 * 60 * 1000 : 90 * 1000;
-    const blockedUntil = Date.now() + cooldownMs;
-    serverTtsQuotaBlockedUntil = blockedUntil;
+  if (sawRateLimit) {
+    // First rate-limit hit without explicit PerDay -> instruct client to pause ~25s for RPM reset and retry!
+    if (!sawExplicitDailyQuota && !isRetryAfterWait) {
+      return NextResponse.json(
+        {
+          code: "TTS_RATE_LIMITED_RPM" satisfies TtsErrorCode,
+          retryAfterSeconds: 26,
+          error:
+            "Dakikalık ücretsiz AI ses hız sınırına ulaşıldı; kısa süre beklenip devam edilecek.",
+        },
+        { status: 429 }
+      );
+    }
+
+    // Still rate-limited even after waiting -> daily free quota exhausted, switch to unlimited voices
+    const blockedUntil = Date.now() + 4 * 60 * 60 * 1000;
+    serverDailyTtsBlockedUntil = blockedUntil;
 
     return NextResponse.json(
       {
         code: "TTS_QUOTA_EXCEEDED" satisfies TtsErrorCode,
-        isDailyQuota,
+        isDailyQuota: true,
         blockedUntil,
         error:
-          "Ücretsiz Gemini AI ses kotası doldu; sınırsız standart Türkçe seslere geçildi.",
+          "Günlük ücretsiz Gemini AI ses kotası doldu; sınırsız standart Türkçe seslere geçildi.",
       },
       { status: 429 }
     );
@@ -400,8 +459,8 @@ async function runWithGeminiTtsFallback(
 }
 
 export async function GET() {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  const apiKeys = getApiKeys();
+  if (apiKeys.length === 0) {
     return NextResponse.json(
       {
         geminiVoicesAvailable: false,
@@ -411,12 +470,12 @@ export async function GET() {
     );
   }
 
-  if (Date.now() < serverTtsQuotaBlockedUntil) {
+  if (Date.now() < serverDailyTtsBlockedUntil) {
     return NextResponse.json(
       {
         geminiVoicesAvailable: false,
         code: "TTS_QUOTA_EXCEEDED" satisfies TtsErrorCode,
-        blockedUntil: serverTtsQuotaBlockedUntil,
+        blockedUntil: serverDailyTtsBlockedUntil,
       },
       { headers: { "Cache-Control": "no-store" } }
     );
@@ -431,17 +490,15 @@ export async function GET() {
 export async function POST(request: Request) {
   try {
     const body = (await request.json()) as {
-      // Single-speaker mode
       text?: unknown;
       voice?: unknown;
-      // Multi-speaker dialogue batch mode
       turns?: unknown;
       femaleVoice?: unknown;
       maleVoice?: unknown;
-      // Shared prosody/style
       rate?: unknown;
       pitch?: unknown;
       tone?: unknown;
+      isRetryAfterWait?: unknown;
     };
 
     const rate =
@@ -456,11 +513,12 @@ export async function POST(request: Request) {
       body.tone === "warm" || body.tone === "natural" || body.tone === "lively"
         ? body.tone
         : "warm";
+    const isRetryAfterWait = body.isRetryAfterWait === true;
 
-    // 1. Multi-speaker Gemini TTS batch request (used by 2-Host Podcast mode)
+    // 1. Multi-speaker Gemini TTS batch request (up to 20 turns per call!)
     if (Array.isArray(body.turns) && body.turns.length > 0) {
-      const apiKey = process.env.GEMINI_API_KEY?.trim();
-      if (!apiKey) {
+      const apiKeys = getApiKeys();
+      if (apiKeys.length === 0) {
         return NextResponse.json(
           {
             code: "NO_API_KEY" satisfies TtsErrorCode,
@@ -470,7 +528,9 @@ export async function POST(request: Request) {
         );
       }
 
-      const parsedTurns = (body.turns as Array<{ speaker?: unknown; text?: unknown }>)
+      const parsedTurns = (
+        body.turns as Array<{ speaker?: unknown; text?: unknown }>
+      )
         .slice(0, MAX_BATCH_TURNS)
         .map((t) => ({
           speaker: (t.speaker === "male" ? "male" : "female") as
@@ -488,7 +548,8 @@ export async function POST(request: Request) {
       }
 
       const femaleVoice =
-        typeof body.femaleVoice === "string" && GEMINI_VOICES.has(body.femaleVoice)
+        typeof body.femaleVoice === "string" &&
+        GEMINI_VOICES.has(body.femaleVoice)
           ? body.femaleVoice
           : "Aoede";
       const maleVoice =
@@ -498,19 +559,22 @@ export async function POST(request: Request) {
 
       const stylePrompt = buildGeminiStylePrompt(tone, rate);
 
-      return await runWithGeminiTtsFallback(apiKey, (ai, model) =>
-        callGeminiMultiSpeakerTts(
-          ai,
-          model,
-          parsedTurns,
-          femaleVoice,
-          maleVoice,
-          stylePrompt
-        )
+      return await runWithGeminiTtsFallback(
+        apiKeys,
+        isRetryAfterWait,
+        (ai, model) =>
+          callGeminiMultiSpeakerTts(
+            ai,
+            model,
+            parsedTurns,
+            femaleVoice,
+            maleVoice,
+            stylePrompt
+          )
       );
     }
 
-    // 2. Single-speaker TTS request (Gemini AI Voice OR Edge TTS Unlimited Fallback)
+    // 2. Single-speaker TTS request
     if (typeof body.text !== "string" || !body.text.trim()) {
       return NextResponse.json(
         { error: "Seslendirilecek metin boş olamaz." },
@@ -519,12 +583,12 @@ export async function POST(request: Request) {
     }
 
     const requestedVoice =
-      typeof body.voice === "string" ? body.voice : "Aoede";
+      typeof body.voice === "string" ? body.voice : "Charon";
 
     // 2a. Gemini Human Studio Voice
     if (GEMINI_VOICES.has(requestedVoice)) {
-      const apiKey = process.env.GEMINI_API_KEY?.trim();
-      if (!apiKey) {
+      const apiKeys = getApiKeys();
+      if (apiKeys.length === 0) {
         return NextResponse.json(
           {
             code: "NO_API_KEY" satisfies TtsErrorCode,
@@ -545,8 +609,17 @@ export async function POST(request: Request) {
       }
 
       const stylePrompt = buildGeminiStylePrompt(tone, rate);
-      return await runWithGeminiTtsFallback(apiKey, (ai, model) =>
-        callGeminiSingleTts(ai, model, trimmedText, requestedVoice, stylePrompt)
+      return await runWithGeminiTtsFallback(
+        apiKeys,
+        isRetryAfterWait,
+        (ai, model) =>
+          callGeminiSingleTts(
+            ai,
+            model,
+            trimmedText,
+            requestedVoice,
+            stylePrompt
+          )
       );
     }
 

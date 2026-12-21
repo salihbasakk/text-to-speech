@@ -17,6 +17,7 @@ export interface PodcastScriptResponse {
 export type PodcastErrorCode =
   | "NO_API_KEY"
   | "INVALID_API_KEY"
+  | "RATE_LIMITED_RPM"
   | "QUOTA_EXCEEDED"
   | "GENERATION_FAILED";
 
@@ -27,8 +28,27 @@ const PRIMARY_GEMINI_MODELS = [
 
 const MAX_SOURCE_CHARS = 45_000;
 
-// In-memory warm-instance cooldown tracker when all models hit 429
-let serverQuotaBlockedUntil = 0;
+let serverDailyQuotaBlockedUntil = 0;
+let requestCounter = 0;
+
+function getApiKeys(): string[] {
+  const raw = process.env.GEMINI_API_KEY ?? "";
+  return raw
+    .split(",")
+    .map((k) => k.trim())
+    .filter(Boolean);
+}
+
+function isRateLimitError(status?: number, text?: string): boolean {
+  if (status === 429) return true;
+  return /429|rate.?limit|RESOURCE_EXHAUSTED|quota|too many requests|set up billing/i.test(
+    text ?? ""
+  );
+}
+
+function isDailyQuotaExhausted(text?: string): boolean {
+  return /PerDay|GenerateRequestsPerDay|daily/i.test(text ?? "");
+}
 
 function getTurnTargetInstruction(
   length: PodcastLength,
@@ -36,15 +56,15 @@ function getTurnTargetInstruction(
   totalParts: number
 ): string {
   if (length === "short") {
-    return "Toplam 12 ila 16 konuşma turu (turn) üret. Konunun en çarpıcı özünü yaklaşık 3-4 dakikalık akıcı bir sohbetle anlat.";
+    return "Toplam 12 ila 14 konuşma turu (turn) üret. Konunun en çarpıcı özünü yaklaşık 3-4 dakikalık akıcı bir sohbetle anlat.";
   }
   if (length === "standard") {
-    return "Toplam 24 ila 32 konuşma turu (turn) üret. Konunun tüm ana başlıklarını, önemli detaylarını ve örneklerini yaklaşık 7-9 dakikalık doyurucu bir sohbetle ele al.";
+    return "Toplam 20 ila 26 konuşma turu (turn) üret. Konunun tüm ana başlıklarını, önemli detaylarını ve örneklerini yaklaşık 7-9 dakikalık doyurucu bir sohbetle ele al.";
   }
   if (totalParts > 1) {
-    return `Bu bölüm ${totalParts} parçalık detaylı podcastin ${partIndex + 1}. parçasıdır. Bu parça için 22 ila 28 konuşma turu (turn) üret ve sana verilen metin bölümünü hiçbir önemli detayı atlamadan derinlemesine konuş.`;
+    return `Bu bölüm ${totalParts} parçalık detaylı podcastin ${partIndex + 1}. parçasıdır. Bu parça için 18 ila 22 konuşma turu (turn) üret ve sana verilen metin bölümünü hiçbir önemli detayı atlamadan derinlemesine konuş.`;
   }
-  return "Toplam 34 ila 42 konuşma turu (turn) üret. Metindeki tüm önemli kavramları, örnekleri ve çıkarımları detaylıca konuş.";
+  return "Toplam 28 ila 32 konuşma turu (turn) üret. Metindeki tüm önemli kavramları, örnekleri ve çıkarımları detaylıca konuş.";
 }
 
 function getPartFlowInstruction(partIndex: number, totalParts: number): string {
@@ -87,10 +107,6 @@ SUNUCULAR:
 6. AKIŞ: ${getPartFlowInstruction(partIndex, totalParts)}`;
 }
 
-/**
- * Future-proof fallback: if static model IDs ever get retired, discover
- * active Flash text models available to this API key dynamically.
- */
 async function discoverAvailableFlashModels(apiKey: string): Promise<string[]> {
   try {
     const res = await fetch(
@@ -110,7 +126,7 @@ async function discoverAvailableFlashModels(apiKey: string): Promise<string[]> {
       }>;
     };
 
-    const candidates = (data.models ?? [])
+    return (data.models ?? [])
       .filter((m) => {
         const name = (m.name ?? "").toLowerCase();
         const supportsGenerate =
@@ -125,10 +141,9 @@ async function discoverAvailableFlashModels(apiKey: string): Promise<string[]> {
         );
       })
       .map((m) => (m.name ?? "").replace(/^models\//, ""))
-      .filter(Boolean);
-
-    // Prefer flash-lite / newer version numbers first
-    return candidates.sort((a, b) => b.localeCompare(a)).slice(0, 3);
+      .filter(Boolean)
+      .sort((a, b) => b.localeCompare(a))
+      .slice(0, 3);
   } catch {
     return [];
   }
@@ -219,7 +234,6 @@ async function callGeminiModel(
       );
     }
 
-    // If a model variant doesn't accept thinkingLevel, retry once without thinkingConfig
     if (status === 400 && includeThinkingLevel && /thinking/i.test(errText)) {
       return callGeminiModel(model, apiKey, systemPrompt, sourceText, false);
     }
@@ -238,7 +252,6 @@ async function callGeminiModel(
     }>;
   };
 
-  // Filter out internal reasoning/thought parts so only pure JSON output is parsed
   const rawJson = data.candidates?.[0]?.content?.parts
     ?.filter((p) => !p.thought)
     .map((p) => p.text ?? "")
@@ -276,13 +289,9 @@ async function callGeminiModel(
   };
 }
 
-/**
- * Lightweight availability check so the UI can disable the 2-Host Podcast
- * option immediately if GEMINI_API_KEY is not configured or currently in quota cooldown.
- */
 export async function GET() {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  const keys = getApiKeys();
+  if (keys.length === 0) {
     return NextResponse.json(
       {
         available: false,
@@ -293,13 +302,13 @@ export async function GET() {
     );
   }
 
-  if (Date.now() < serverQuotaBlockedUntil) {
+  if (Date.now() < serverDailyQuotaBlockedUntil) {
     return NextResponse.json(
       {
         available: false,
         code: "QUOTA_EXCEEDED" satisfies PodcastErrorCode,
-        blockedUntil: serverQuotaBlockedUntil,
-        reason: "Ücretsiz kullanım limiti doldu",
+        blockedUntil: serverDailyQuotaBlockedUntil,
+        reason: "Günlük ücretsiz kullanım limiti doldu",
       },
       { headers: { "Cache-Control": "no-store" } }
     );
@@ -320,10 +329,11 @@ export async function POST(request: Request) {
       length?: unknown;
       partIndex?: unknown;
       totalParts?: unknown;
+      isRetryAfterWait?: unknown;
     };
 
-    const apiKey = process.env.GEMINI_API_KEY?.trim();
-    if (!apiKey) {
+    const apiKeys = getApiKeys();
+    if (apiKeys.length === 0) {
       return NextResponse.json(
         {
           code: "NO_API_KEY" satisfies PodcastErrorCode,
@@ -351,17 +361,15 @@ export async function POST(request: Request) {
       );
     }
 
-    const sourceText = trimmedInput;
-
     const femaleName =
       typeof body.femaleName === "string" && body.femaleName.trim()
         ? body.femaleName.trim().slice(0, 24)
-        : "Emel";
+        : "Zeynep";
 
     const maleName =
       typeof body.maleName === "string" && body.maleName.trim()
         ? body.maleName.trim().slice(0, 24)
-        : "Ahmet";
+        : "Mert";
 
     const length: PodcastLength =
       body.length === "short" ||
@@ -386,6 +394,8 @@ export async function POST(request: Request) {
         ? body.partIndex
         : 0;
 
+    const isRetryAfterWait = body.isRetryAfterWait === true;
+
     const systemPrompt = buildSystemPrompt(
       femaleName,
       maleName,
@@ -395,108 +405,124 @@ export async function POST(request: Request) {
     );
 
     let lastError: unknown = null;
-    let sawQuota429 = false;
-    let isDailyQuota = false;
+    let sawRateLimit = false;
+    let sawExplicitDailyQuota = false;
     let allReturned404 = true;
 
-    const tryModelList = async (
-      models: readonly string[]
-    ): Promise<PodcastScriptResponse | null> => {
-      for (const model of models) {
-        try {
-          const result = await callGeminiModel(
-            model,
-            apiKey,
-            systemPrompt,
-            sourceText
-          );
-          serverQuotaBlockedUntil = 0;
-          allReturned404 = false;
-          return result;
-        } catch (err) {
-          lastError = err;
-          const typedErr = err as {
-            status?: number;
-            code?: PodcastErrorCode;
-            rawBody?: string;
-          };
+    const startKeyOffset = requestCounter++ % apiKeys.length;
+    const rotatedKeys = [
+      ...apiKeys.slice(startKeyOffset),
+      ...apiKeys.slice(0, startKeyOffset),
+    ];
 
-          if (typedErr?.status !== 404) {
+    for (const apiKey of rotatedKeys) {
+      const tryModelList = async (
+        models: readonly string[]
+      ): Promise<PodcastScriptResponse | null> => {
+        for (const model of models) {
+          try {
+            const result = await callGeminiModel(
+              model,
+              apiKey,
+              systemPrompt,
+              trimmedInput
+            );
+            serverDailyQuotaBlockedUntil = 0;
             allReturned404 = false;
-          }
+            return result;
+          } catch (err) {
+            lastError = err;
+            const typedErr = err as {
+              status?: number;
+              code?: PodcastErrorCode;
+              rawBody?: string;
+            };
+            const combinedMsg = `${err instanceof Error ? err.message : ""} ${typedErr?.rawBody ?? ""}`;
 
-          if (typedErr?.code === "INVALID_API_KEY") {
-            throw err;
-          }
-
-          if (typedErr?.status === 429) {
-            sawQuota429 = true;
-            if (/PerDay|GenerateRequestsPerDay/i.test(typedErr.rawBody ?? "")) {
-              isDailyQuota = true;
+            if (typedErr?.status !== 404) {
+              allReturned404 = false;
             }
-            continue;
-          }
-
-          if (
-            typedErr?.status === 404 ||
-            typedErr?.status === 503 ||
-            typedErr?.status === undefined
-          ) {
-            continue;
+            if (typedErr?.code === "INVALID_API_KEY") {
+              throw err;
+            }
+            if (isRateLimitError(typedErr?.status, combinedMsg)) {
+              sawRateLimit = true;
+              if (isDailyQuotaExhausted(combinedMsg)) {
+                sawExplicitDailyQuota = true;
+              }
+              continue;
+            }
+            if (
+              typedErr?.status === 404 ||
+              typedErr?.status === 503 ||
+              typedErr?.status === undefined
+            ) {
+              continue;
+            }
           }
         }
-      }
-      return null;
-    };
+        return null;
+      };
 
-    try {
-      let result = await tryModelList(PRIMARY_GEMINI_MODELS);
+      try {
+        let result = await tryModelList(PRIMARY_GEMINI_MODELS);
 
-      // If Google ever renames/retires static model IDs, auto-discover active Flash models
-      if (!result && allReturned404) {
-        const discovered = await discoverAvailableFlashModels(apiKey);
-        const freshModels = discovered.filter(
-          (m) =>
-            !(PRIMARY_GEMINI_MODELS as readonly string[]).includes(m)
-        );
-        if (freshModels.length > 0) {
-          result = await tryModelList(freshModels);
+        if (!result && allReturned404) {
+          const discovered = await discoverAvailableFlashModels(apiKey);
+          const freshModels = discovered.filter(
+            (m) => !(PRIMARY_GEMINI_MODELS as readonly string[]).includes(m)
+          );
+          if (freshModels.length > 0) {
+            result = await tryModelList(freshModels);
+          }
         }
-      }
 
-      if (result) {
-        return NextResponse.json(result, {
-          headers: { "Cache-Control": "no-store" },
-        });
+        if (result) {
+          return NextResponse.json(result, {
+            headers: { "Cache-Control": "no-store" },
+          });
+        }
+      } catch (err) {
+        const typedErr = err as { code?: PodcastErrorCode };
+        if (typedErr?.code === "INVALID_API_KEY" && apiKeys.length === 1) {
+          return NextResponse.json(
+            {
+              code: "INVALID_API_KEY" satisfies PodcastErrorCode,
+              error:
+                err instanceof Error ? err.message : "Geçersiz API anahtarı.",
+            },
+            { status: 400 }
+          );
+        }
+        lastError = err;
       }
-    } catch (err) {
-      const typedErr = err as { code?: PodcastErrorCode };
-      if (typedErr?.code === "INVALID_API_KEY") {
-        return NextResponse.json(
-          {
-            code: "INVALID_API_KEY" satisfies PodcastErrorCode,
-            error:
-              err instanceof Error ? err.message : "Geçersiz API anahtarı.",
-          },
-          { status: 400 }
-        );
-      }
-      lastError = err;
     }
 
-    if (sawQuota429) {
-      const cooldownMs = isDailyQuota ? 4 * 60 * 60 * 1000 : 90 * 1000;
-      const blockedUntil = Date.now() + cooldownMs;
-      serverQuotaBlockedUntil = blockedUntil;
+    if (sawRateLimit) {
+      // First time hitting rate limit without explicit PerDay -> tell client to wait ~25s and retry!
+      if (!sawExplicitDailyQuota && !isRetryAfterWait) {
+        return NextResponse.json(
+          {
+            code: "RATE_LIMITED_RPM" satisfies PodcastErrorCode,
+            retryAfterSeconds: 26,
+            error:
+              "Dakikalık ücretsiz istek hız sınırına ulaşıldı; kısa süre beklenip devam edilecek.",
+          },
+          { status: 429 }
+        );
+      }
+
+      // Still rate-limited even after waiting (or explicit PerDay) -> daily quota exhausted
+      const blockedUntil = Date.now() + 4 * 60 * 60 * 1000;
+      serverDailyQuotaBlockedUntil = blockedUntil;
 
       return NextResponse.json(
         {
           code: "QUOTA_EXCEEDED" satisfies PodcastErrorCode,
-          isDailyQuota,
+          isDailyQuota: true,
           blockedUntil,
-          error: isDailyQuota
-            ? "Günlük ücretsiz Gemini podcast limiti doldu. Podcast seçeneği geçici olarak kapatıldı; Birebir Seslendirme modunu sınırsız kullanmaya devam edebilirsiniz."
-            : "Dakikalık ücretsiz Gemini istek sınırına ulaşıldı. Podcast seçeneği kısa süreliğine kapatıldı; Birebir Seslendirme modunu hemen kullanabilirsiniz.",
+          error:
+            "Günlük ücretsiz Gemini podcast kotası doldu. Podcast seçeneği geçici olarak kapatıldı; Birebir Seslendirme modunu sınırsız kullanabilirsiniz.",
         },
         { status: 429 }
       );
