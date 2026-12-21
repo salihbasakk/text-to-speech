@@ -173,6 +173,9 @@ const PREVIEW_SAMPLE_TEXT =
   "Merhaba! Bugün bu konuyu gerçek bir podcast sohbeti tadında, doğal bir sesle birlikte inceleyeceğiz.";
 const PODCAST_COOLDOWN_STORAGE_KEY = "tts_podcast_blocked_until";
 const AI_VOICE_COOLDOWN_STORAGE_KEY = "tts_ai_voice_blocked_until";
+const PDF_PAGES_PER_CHAPTER = 20;
+const MAX_MANUAL_PDF_PAGES = 25;
+const MAX_CHARS_PER_PART = 25_000;
 
 function slugifyText(input: string, maxLen = 42): string {
   return (
@@ -286,6 +289,8 @@ export default function TtsStudio() {
 
   // Text & processing state
   const [sourceText, setSourceText] = useState<string>("");
+  const [textParts, setTextParts] = useState<string[]>([]);
+  const [activeTextPartIndex, setActiveTextPartIndex] = useState<number>(0);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [processStatus, setProcessStatus] = useState<string>("");
   const [completedChunks, setCompletedChunks] = useState<number>(0);
@@ -318,6 +323,42 @@ export default function TtsStudio() {
     () => splitIntoChunks(sourceText, chunkSizeForSingleMode, podcastClean),
     [sourceText, chunkSizeForSingleMode, podcastClean]
   );
+
+  const pdfChapters = useMemo(() => {
+    if (
+      docMeta?.kind !== "pdf" ||
+      !docMeta.numPages ||
+      docMeta.numPages <= PDF_PAGES_PER_CHAPTER
+    ) {
+      return [];
+    }
+    const chapters: Array<{ index: number; start: number; end: number }> = [];
+    for (
+      let s = 1, idx = 0;
+      s <= docMeta.numPages;
+      s += PDF_PAGES_PER_CHAPTER, idx++
+    ) {
+      chapters.push({
+        index: idx,
+        start: s,
+        end: Math.min(docMeta.numPages, s + PDF_PAGES_PER_CHAPTER - 1),
+      });
+    }
+    return chapters;
+  }, [docMeta]);
+
+  const loadSmartSlicedText = (raw: string) => {
+    if (raw.length > 28_000) {
+      const parts = splitIntoChunks(raw, MAX_CHARS_PER_PART, false);
+      setTextParts(parts);
+      setActiveTextPartIndex(0);
+      setSourceText(parts[0] ?? "");
+    } else {
+      setTextParts([]);
+      setActiveTextPartIndex(0);
+      setSourceText(raw);
+    }
+  };
 
   const estimatedDuration = useMemo(() => {
     if (mode === "podcast-2host") {
@@ -615,6 +656,7 @@ export default function TtsStudio() {
 
       if (isPdf) {
         const meta: PdfMetadata = await loadPdfMetadata(file);
+        const initialEnd = Math.min(meta.numPages, PDF_PAGES_PER_CHAPTER);
         setPdfFile(file);
         setDocMeta({
           kind: "pdf",
@@ -623,12 +665,12 @@ export default function TtsStudio() {
           numPages: meta.numPages,
         });
         setStartPage(1);
-        setEndPage(meta.numPages);
+        setEndPage(initialEnd);
 
         const extracted = await extractPdfText(
           file,
           1,
-          meta.numPages,
+          initialEnd,
           (current, total) => setPdfProgress({ current, total })
         );
 
@@ -637,7 +679,7 @@ export default function TtsStudio() {
             "Bu PDF içinde seçilebilir metin bulunamadı (taranmış görsel PDF olabilir)."
           );
         } else {
-          setSourceText(extracted);
+          loadSmartSlicedText(extracted);
         }
       } else {
         const raw = await file.text();
@@ -652,7 +694,7 @@ export default function TtsStudio() {
         if (!cleaned) {
           setErrorMessage("Seçilen metin dosyası boş görünüyor.");
         } else {
-          setSourceText(cleaned);
+          loadSmartSlicedText(cleaned);
         }
       }
     } catch (err) {
@@ -667,14 +709,28 @@ export default function TtsStudio() {
     }
   };
 
-  const handleReExtractRange = async () => {
+  const extractSpecificPdfRange = async (
+    requestedStart: number,
+    requestedEnd: number
+  ) => {
     if (!pdfFile || !docMeta || docMeta.kind !== "pdf" || !docMeta.numPages) {
       return;
     }
     setErrorMessage(null);
 
-    const safeStart = Math.max(1, Math.min(startPage, docMeta.numPages));
-    const safeEnd = Math.max(safeStart, Math.min(endPage, docMeta.numPages));
+    const safeStart = Math.max(1, Math.min(requestedStart, docMeta.numPages));
+    const clampedMaxEnd = Math.min(
+      docMeta.numPages,
+      safeStart + MAX_MANUAL_PDF_PAGES - 1
+    );
+    const safeEnd = Math.max(safeStart, Math.min(requestedEnd, clampedMaxEnd));
+
+    if (requestedEnd - safeStart + 1 > MAX_MANUAL_PDF_PAGES) {
+      setErrorMessage(
+        `Performans ve kota koruması için tek seferde en fazla ${MAX_MANUAL_PDF_PAGES} sayfa işlenebilir (${safeStart}–${safeEnd} arası seçildi).`
+      );
+    }
+
     setStartPage(safeStart);
     setEndPage(safeEnd);
 
@@ -690,7 +746,7 @@ export default function TtsStudio() {
       if (!extracted.trim()) {
         setErrorMessage("Seçilen sayfa aralığında metin bulunamadı.");
       } else {
-        setSourceText(extracted);
+        loadSmartSlicedText(extracted);
       }
     } catch (err) {
       setErrorMessage(
@@ -704,11 +760,17 @@ export default function TtsStudio() {
     }
   };
 
+  const handleReExtractRange = async () => {
+    await extractSpecificPdfRange(startPage, endPage);
+  };
+
   const clearUploadedFile = () => {
     setPdfFile(null);
     setDocMeta(null);
     setStartPage(1);
     setEndPage(1);
+    setTextParts([]);
+    setActiveTextPartIndex(0);
     setSourceText("");
     setErrorMessage(null);
     if (fileInputRef.current) {
@@ -723,7 +785,7 @@ export default function TtsStudio() {
       if (clip.trim()) {
         setDocMeta(null);
         setPdfFile(null);
-        setSourceText(clip);
+        loadSmartSlicedText(clip);
       } else {
         setErrorMessage("Panoda yapıştırılacak metin bulunamadı.");
       }
@@ -967,10 +1029,18 @@ export default function TtsStudio() {
       const mergedBlob = new Blob(audioParts, { type: "audio/mpeg" });
       const url = URL.createObjectURL(mergedBlob);
       const baseName = buildAudioBaseName(docMeta, sourceText, generatedTitle);
+      const partTag =
+        docMeta?.kind === "pdf" &&
+        docMeta.numPages &&
+        (startPage !== 1 || endPage !== docMeta.numPages)
+          ? `-s${startPage}-${endPage}`
+          : textParts.length > 1
+            ? `-bolum-${activeTextPartIndex + 1}`
+            : "";
       setAudioUrl(url);
       setAudioSize(mergedBlob.size);
       setAudioFileName(
-        `${baseName}-podcast-${femaleOpt.shortSlug}-${maleOpt.shortSlug}.mp3`
+        `${baseName}${partTag}-podcast-${femaleOpt.shortSlug}-${maleOpt.shortSlug}.mp3`
       );
       setIsPartialAudio(controller.signal.aborted);
     }
@@ -995,6 +1065,23 @@ export default function TtsStudio() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
+    // Keep mobile screen awake while generating MP3
+    let wakeLockSentinel: WakeLockSentinel | null = null;
+    if (typeof navigator !== "undefined" && "wakeLock" in navigator) {
+      try {
+        wakeLockSentinel = await navigator.wakeLock.request("screen");
+      } catch {
+        // ignore if unsupported or low battery mode
+      }
+    }
+
+    const releaseWakeLock = () => {
+      if (wakeLockSentinel) {
+        void wakeLockSentinel.release().catch(() => {});
+        wakeLockSentinel = null;
+      }
+    };
+
     setIsProcessing(true);
     setIsPartialAudio(false);
     setCompletedChunks(0);
@@ -1016,6 +1103,7 @@ export default function TtsStudio() {
           );
         }
       } finally {
+        releaseWakeLock();
         setIsProcessing(false);
         setProcessStatus("");
         abortControllerRef.current = null;
@@ -1030,6 +1118,7 @@ export default function TtsStudio() {
       podcastClean
     );
     if (chunks.length === 0) {
+      releaseWakeLock();
       setIsProcessing(false);
       setErrorMessage("Seslendirilecek geçerli metin bulunamadı.");
       return;
@@ -1147,7 +1236,9 @@ export default function TtsStudio() {
           docMeta.numPages &&
           (startPage !== 1 || endPage !== docMeta.numPages)
             ? `-s${startPage}-${endPage}`
-            : "";
+            : textParts.length > 1
+              ? `-bolum-${activeTextPartIndex + 1}`
+              : "";
 
         setAudioUrl(url);
         setAudioSize(mergedBlob.size);
@@ -1180,6 +1271,7 @@ export default function TtsStudio() {
         }
       }
     } finally {
+      releaseWakeLock();
       setIsProcessing(false);
       setProcessStatus("");
       abortControllerRef.current = null;
@@ -1495,13 +1587,51 @@ export default function TtsStudio() {
                   </button>
                 </div>
 
-                {/* Page Range Selector for Multi-page PDFs */}
+                {/* Auto-Split Chapter Selector for Large PDFs (>20 pages) */}
+                {pdfChapters.length > 1 && (
+                  <div className="mt-3 space-y-2 border-t border-slate-800/80 pt-3">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <span className="text-xs font-medium text-indigo-300">
+                        Uzun PDF otomatik {pdfChapters.length} bölüme ayrıldı
+                        (her bölüm {PDF_PAGES_PER_CHAPTER} sayfa):
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {pdfChapters.map((ch) => {
+                        const isActiveChapter =
+                          startPage === ch.start && endPage === ch.end;
+                        return (
+                          <button
+                            key={ch.index}
+                            type="button"
+                            disabled={isProcessing || isExtractingFile}
+                            onClick={() =>
+                              void extractSpecificPdfRange(ch.start, ch.end)
+                            }
+                            className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                              isActiveChapter
+                                ? "border-indigo-500 bg-indigo-500/20 text-white"
+                                : "border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                            }`}
+                          >
+                            Bölüm {ch.index + 1}{" "}
+                            <span className="text-[11px] opacity-75">
+                              (s. {ch.start}–{ch.end})
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Manual Page Range Selector (max 25 pages per run) */}
                 {docMeta.kind === "pdf" &&
                   docMeta.numPages &&
                   docMeta.numPages > 1 && (
                     <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-3">
                       <span className="text-xs text-slate-400">
-                        Sayfa aralığı:
+                        Özel aralık (maks. {MAX_MANUAL_PDF_PAGES} sayfa):
                       </span>
                       <input
                         type="number"
@@ -1557,6 +1687,36 @@ export default function TtsStudio() {
               </div>
             )}
 
+            {/* Auto-Split Parts Selector when pasted/extracted text > 28k chars */}
+            {textParts.length > 1 && (
+              <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/10 p-3 space-y-2">
+                <p className="text-xs font-medium text-indigo-200">
+                  Uzun metin performans ve kota koruması için{" "}
+                  {textParts.length} bölüme ayrıldı:
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {textParts.map((part, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() => {
+                        setActiveTextPartIndex(idx);
+                        setSourceText(part);
+                      }}
+                      className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                        activeTextPartIndex === idx
+                          ? "border-indigo-400 bg-indigo-500 text-white"
+                          : "border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-600"
+                      }`}
+                    >
+                      Metin Bölümü {idx + 1} / {textParts.length}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Always-Visible Textarea + Quick Paste / Clear Controls */}
             <div>
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -1565,7 +1725,11 @@ export default function TtsStudio() {
                   className="text-xs font-medium text-slate-300"
                 >
                   {docMeta
-                    ? "Dosyadan Çıkarılan Metin (düzenleyebilirsiniz)"
+                    ? docMeta.kind === "pdf" &&
+                      docMeta.numPages &&
+                      docMeta.numPages > PDF_PAGES_PER_CHAPTER
+                      ? `Seçili Bölüm Metni (Sayfa ${startPage}–${endPage})`
+                      : "Dosyadan Çıkarılan Metin (düzenleyebilirsiniz)"
                     : mode === "podcast-2host"
                       ? "Kaynak Metin (İngilizce veya Türkçe olabilir)"
                       : mode === "en-to-tr"
@@ -1587,6 +1751,8 @@ export default function TtsStudio() {
                       type="button"
                       onClick={() => {
                         setSourceText("");
+                        setTextParts([]);
+                        setActiveTextPartIndex(0);
                         setDocMeta(null);
                         setPdfFile(null);
                         if (fileInputRef.current) {
@@ -1606,7 +1772,14 @@ export default function TtsStudio() {
                 rows={8}
                 disabled={isProcessing}
                 value={sourceText}
-                onChange={(e) => setSourceText(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val.length > 28_000 && textParts.length === 0) {
+                    loadSmartSlicedText(val);
+                  } else {
+                    setSourceText(val);
+                  }
+                }}
                 placeholder={
                   mode === "podcast-2host"
                     ? "Podcast konusu olacak İngilizce veya Türkçe makaleyi / notları buraya yapıştırın (veya yukarıdan PDF yükleyin)..."

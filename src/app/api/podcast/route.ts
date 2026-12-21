@@ -25,7 +25,7 @@ const PRIMARY_GEMINI_MODELS = [
   "gemini-3.6-flash",
 ] as const;
 
-const MAX_SOURCE_CHARS = 180_000;
+const MAX_SOURCE_CHARS = 45_000;
 
 // In-memory warm-instance cooldown tracker when all models hit 429
 let serverQuotaBlockedUntil = 0;
@@ -341,7 +341,17 @@ export async function POST(request: Request) {
       );
     }
 
-    const sourceText = body.text.trim().slice(0, MAX_SOURCE_CHARS);
+    const trimmedInput = body.text.trim();
+    if (trimmedInput.length > MAX_SOURCE_CHARS) {
+      return NextResponse.json(
+        {
+          error: `Tek seferde en fazla ${MAX_SOURCE_CHARS.toLocaleString("tr-TR")} karakter (~25 sayfa) işlenebilir. Lütfen üstteki Bölüm seçiciden parça parça oluşturun.`,
+        },
+        { status: 400 }
+      );
+    }
+
+    const sourceText = trimmedInput;
 
     const femaleName =
       typeof body.femaleName === "string" && body.femaleName.trim()
