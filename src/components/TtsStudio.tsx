@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
+  ClipboardPaste,
   Copy,
   Download,
   FileText,
@@ -19,6 +20,7 @@ import {
 import {
   estimateAudioMinutes,
   formatBytes,
+  normalizeText,
   splitIntoChunks,
 } from "@/lib/text-chunker";
 import {
@@ -29,7 +31,13 @@ import {
 
 type Mode = "en-to-tr" | "tr-direct";
 type VoiceId = "tr-TR-EmelNeural" | "tr-TR-AhmetNeural";
-type InputTab = "pdf" | "text";
+
+interface UploadedDocMeta {
+  kind: "pdf" | "text";
+  fileName: string;
+  fileSize: number;
+  numPages?: number;
+}
 
 const SPEED_OPTIONS = [
   { label: "0.85x", rate: "-15%", multiplier: 0.85 },
@@ -44,10 +52,10 @@ const VOICE_OPTIONS: { id: VoiceId; name: string; desc: string }[] = [
   { id: "tr-TR-AhmetNeural", name: "Ahmet", desc: "Erkek · Doğal Nöral Ses" },
 ];
 
-function slugifyFileName(name: string): string {
+function slugifyText(input: string, maxLen = 42): string {
   return (
-    name
-      .replace(/\.pdf$/i, "")
+    input
+      .replace(/\.(pdf|txt|md)$/i, "")
       .toLowerCase()
       .replace(/ğ/g, "g")
       .replace(/ü/g, "u")
@@ -57,22 +65,33 @@ function slugifyFileName(name: string): string {
       .replace(/ç/g, "c")
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "")
-      .slice(0, 48) || "sesli-metin"
+      .slice(0, maxLen)
+      .replace(/-+$/g, "") || "sesli-metin"
   );
 }
 
+function buildAudioBaseName(
+  docMeta: UploadedDocMeta | null,
+  rawText: string
+): string {
+  if (docMeta) {
+    return slugifyText(docMeta.fileName, 48);
+  }
+  const firstWords = rawText.trim().split(/\s+/).slice(0, 5).join(" ");
+  return slugifyText(firstWords, 36);
+}
+
 export default function TtsStudio() {
-  const [activeTab, setActiveTab] = useState<InputTab>("pdf");
   const [mode, setMode] = useState<Mode>("en-to-tr");
   const [voice, setVoice] = useState<VoiceId>("tr-TR-EmelNeural");
   const [speedIndex, setSpeedIndex] = useState<number>(1);
 
-  // PDF state
+  // File (PDF / TXT / MD) state
   const [pdfFile, setPdfFile] = useState<File | null>(null);
-  const [pdfMeta, setPdfMeta] = useState<PdfMetadata | null>(null);
+  const [docMeta, setDocMeta] = useState<UploadedDocMeta | null>(null);
   const [startPage, setStartPage] = useState<number>(1);
   const [endPage, setEndPage] = useState<number>(1);
-  const [isExtractingPdf, setIsExtractingPdf] = useState<boolean>(false);
+  const [isExtractingFile, setIsExtractingFile] = useState<boolean>(false);
   const [pdfProgress, setPdfProgress] = useState<{
     current: number;
     total: number;
@@ -121,61 +140,93 @@ export default function TtsStudio() {
     if (!file) return;
     setErrorMessage(null);
 
-    if (
-      file.type !== "application/pdf" &&
-      !file.name.toLowerCase().endsWith(".pdf")
-    ) {
-      setErrorMessage("Lütfen geçerli bir PDF dosyası seçin.");
+    const lowerName = file.name.toLowerCase();
+    const isPdf =
+      file.type === "application/pdf" || lowerName.endsWith(".pdf");
+    const isTextFile =
+      file.type.startsWith("text/") ||
+      lowerName.endsWith(".txt") ||
+      lowerName.endsWith(".md");
+
+    if (!isPdf && !isTextFile) {
+      setErrorMessage(
+        "Lütfen geçerli bir PDF (.pdf) veya metin (.txt, .md) dosyası seçin."
+      );
       return;
     }
 
     try {
-      setIsExtractingPdf(true);
+      setIsExtractingFile(true);
       setPdfProgress(null);
-      const meta = await loadPdfMetadata(file);
-      setPdfFile(file);
-      setPdfMeta(meta);
-      setStartPage(1);
-      setEndPage(meta.numPages);
 
-      // Automatically extract text right away for seamless UX
-      const extracted = await extractPdfText(
-        file,
-        1,
-        meta.numPages,
-        (current, total) => setPdfProgress({ current, total })
-      );
+      if (isPdf) {
+        const meta: PdfMetadata = await loadPdfMetadata(file);
+        setPdfFile(file);
+        setDocMeta({
+          kind: "pdf",
+          fileName: meta.fileName,
+          fileSize: meta.fileSize,
+          numPages: meta.numPages,
+        });
+        setStartPage(1);
+        setEndPage(meta.numPages);
 
-      if (!extracted.trim()) {
-        setErrorMessage(
-          "Bu PDF içinde seçilebilir metin bulunamadı (taranmış görsel PDF olabilir)."
+        const extracted = await extractPdfText(
+          file,
+          1,
+          meta.numPages,
+          (current, total) => setPdfProgress({ current, total })
         );
+
+        if (!extracted.trim()) {
+          setErrorMessage(
+            "Bu PDF içinde seçilebilir metin bulunamadı (taranmış görsel PDF olabilir)."
+          );
+        } else {
+          setSourceText(extracted);
+        }
       } else {
-        setSourceText(extracted);
+        // Plain text / Markdown file
+        const raw = await file.text();
+        const cleaned = normalizeText(raw);
+        setPdfFile(null);
+        setDocMeta({
+          kind: "text",
+          fileName: file.name,
+          fileSize: file.size,
+        });
+
+        if (!cleaned) {
+          setErrorMessage("Seçilen metin dosyası boş görünüyor.");
+        } else {
+          setSourceText(cleaned);
+        }
       }
     } catch (err) {
       setErrorMessage(
         err instanceof Error
-          ? `PDF okunamadı: ${err.message}`
-          : "PDF dosyası okunurken bir hata oluştu."
+          ? `Dosya okunamadı: ${err.message}`
+          : "Dosya okunurken bir hata oluştu."
       );
     } finally {
-      setIsExtractingPdf(false);
+      setIsExtractingFile(false);
       setPdfProgress(null);
     }
   };
 
   const handleReExtractRange = async () => {
-    if (!pdfFile || !pdfMeta) return;
+    if (!pdfFile || !docMeta || docMeta.kind !== "pdf" || !docMeta.numPages) {
+      return;
+    }
     setErrorMessage(null);
 
-    const safeStart = Math.max(1, Math.min(startPage, pdfMeta.numPages));
-    const safeEnd = Math.max(safeStart, Math.min(endPage, pdfMeta.numPages));
+    const safeStart = Math.max(1, Math.min(startPage, docMeta.numPages));
+    const safeEnd = Math.max(safeStart, Math.min(endPage, docMeta.numPages));
     setStartPage(safeStart);
     setEndPage(safeEnd);
 
     try {
-      setIsExtractingPdf(true);
+      setIsExtractingFile(true);
       setPdfProgress({ current: 0, total: safeEnd - safeStart + 1 });
       const extracted = await extractPdfText(
         pdfFile,
@@ -195,14 +246,14 @@ export default function TtsStudio() {
           : "PDF sayfaları okunurken hata oluştu."
       );
     } finally {
-      setIsExtractingPdf(false);
+      setIsExtractingFile(false);
       setPdfProgress(null);
     }
   };
 
-  const clearPdf = () => {
+  const clearUploadedFile = () => {
     setPdfFile(null);
-    setPdfMeta(null);
+    setDocMeta(null);
     setStartPage(1);
     setEndPage(1);
     setSourceText("");
@@ -212,12 +263,30 @@ export default function TtsStudio() {
     }
   };
 
+  const handlePasteFromClipboard = async () => {
+    setErrorMessage(null);
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (clip.trim()) {
+        setDocMeta(null);
+        setPdfFile(null);
+        setSourceText(clip);
+      } else {
+        setErrorMessage("Panoda yapıştırılacak metin bulunamadı.");
+      }
+    } catch {
+      setErrorMessage(
+        "Pano izni verilemedi; metin kutusuna basılı tutup yapıştırabilirsiniz."
+      );
+    }
+  };
+
   const handleGenerate = async () => {
     setErrorMessage(null);
     const chunks = splitIntoChunks(sourceText, 1400);
 
     if (chunks.length === 0) {
-      setErrorMessage("Lütfen önce bir PDF yükleyin veya metin girin.");
+      setErrorMessage("Lütfen metin kutusuna bir metin girin veya dosya yükleyin.");
       return;
     }
 
@@ -306,12 +375,12 @@ export default function TtsStudio() {
       if (audioParts.length > 0) {
         const mergedBlob = new Blob(audioParts, { type: "audio/mpeg" });
         const url = URL.createObjectURL(mergedBlob);
-        const baseName = pdfMeta
-          ? slugifyFileName(pdfMeta.fileName)
-          : "sesli-metin";
+        const baseName = buildAudioBaseName(docMeta, sourceText);
         const voiceShort = voice === "tr-TR-EmelNeural" ? "emel" : "ahmet";
         const rangeSuffix =
-          pdfMeta && (startPage !== 1 || endPage !== pdfMeta.numPages)
+          docMeta?.kind === "pdf" &&
+          docMeta.numPages &&
+          (startPage !== 1 || endPage !== docMeta.numPages)
             ? `-s${startPage}-${endPage}`
             : "";
 
@@ -322,7 +391,6 @@ export default function TtsStudio() {
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
-        // User cancelled: still provide partial audio if any chunks succeeded
         if (audioParts.length > 0) {
           const mergedBlob = new Blob(audioParts, { type: "audio/mpeg" });
           const url = URL.createObjectURL(mergedBlob);
@@ -337,7 +405,6 @@ export default function TtsStudio() {
             ? err.message
             : "İşlem sırasında beklenmeyen bir hata oluştu."
         );
-        // Preserve partial audio if we already generated some chunks
         if (audioParts.length > 0) {
           const mergedBlob = new Blob(audioParts, { type: "audio/mpeg" });
           const url = URL.createObjectURL(mergedBlob);
@@ -379,14 +446,14 @@ export default function TtsStudio() {
         <header className="mb-6 text-center sm:mb-8">
           <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-3 py-1 text-xs font-medium text-indigo-300">
             <Headphones className="h-3.5 w-3.5" />
-            Ücretsiz · PDF &amp; Metin → Türkçe MP3
+            Ücretsiz · Metin &amp; PDF → Türkçe MP3
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-white sm:text-4xl">
             Sesli Okuyucu
           </h1>
           <p className="mt-2 text-sm text-slate-400 sm:text-base">
-            İngilizce PDF veya metinleri Türkçeye çevirip seslendirin, ya da
-            doğrudan Türkçe metni MP3 olarak telefonunuza indirin.
+            İster doğrudan metin yapıştırın, ister PDF / TXT dosyası yükleyin;
+            Türkçeye çevirip veya direkt seslendirip MP3 olarak indirin.
           </p>
         </header>
 
@@ -422,7 +489,7 @@ export default function TtsStudio() {
                     İngilizce → Türkçe
                   </div>
                   <div className="text-xs text-slate-400">
-                    Çevir ve Türkçe seslendir
+                    Metni / PDF&apos;yi çevir ve seslendir
                   </div>
                 </div>
               </button>
@@ -456,220 +523,228 @@ export default function TtsStudio() {
             </div>
           </section>
 
-          {/* Input Section (PDF or Text) */}
-          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:p-5">
-            <div className="mb-4 flex items-center justify-between gap-2">
+          {/* Unified Input Section: Both Direct Text AND PDF/TXT File Upload */}
+          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                2. İçerik Kaynağı
+                2. Metin Girin veya Dosya Yükleyin
               </span>
-              <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-1">
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("pdf")}
-                  className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
-                    activeTab === "pdf"
-                      ? "bg-slate-800 text-white"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  <Upload className="h-3.5 w-3.5" />
-                  PDF Yükle
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("text")}
-                  className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
-                    activeTab === "text"
-                      ? "bg-slate-800 text-white"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  <FileText className="h-3.5 w-3.5" />
-                  Metin Yapıştır
-                </button>
-              </div>
+              <span className="text-xs text-slate-500">
+                Uzun metinler otomatik parçalara bölünür
+              </span>
             </div>
 
-            {activeTab === "pdf" && (
-              <div className="mb-4 space-y-3">
-                {!pdfMeta ? (
-                  <div
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setIsDragging(true);
-                    }}
-                    onDragLeave={() => setIsDragging(false)}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      setIsDragging(false);
-                      const dropped = e.dataTransfer.files?.[0] ?? null;
-                      void handleFileSelected(dropped);
-                    }}
-                    onClick={() => fileInputRef.current?.click()}
-                    className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-8 text-center transition ${
-                      isDragging
-                        ? "border-indigo-400 bg-indigo-500/10"
-                        : "border-slate-700 bg-slate-950/60 hover:border-indigo-500/60 hover:bg-slate-950"
-                    }`}
-                  >
-                    <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-indigo-500/15 text-indigo-400">
-                      {isExtractingPdf ? (
-                        <Loader2 className="h-6 w-6 animate-spin" />
-                      ) : (
-                        <Upload className="h-6 w-6" />
-                      )}
-                    </div>
-                    <p className="text-sm font-medium text-white">
-                      {isExtractingPdf
-                        ? "PDF okunuyor..."
-                        : "PDF dosyasını seçin veya buraya sürükleyin"}
-                    </p>
-                    <p className="mt-1 text-xs text-slate-400">
-                      Uzun PDF&apos;ler tarayıcınızda işlenir — boyut sınırı yok
-                    </p>
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept="application/pdf,.pdf"
-                      className="hidden"
-                      onChange={(e) =>
-                        void handleFileSelected(e.target.files?.[0] ?? null)
-                      }
-                    />
+            {/* File Upload Bar / Loaded File Card */}
+            {!docMeta ? (
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDragging(false);
+                  const dropped = e.dataTransfer.files?.[0] ?? null;
+                  void handleFileSelected(dropped);
+                }}
+                onClick={() => {
+                  if (!isProcessing && !isExtractingFile) {
+                    fileInputRef.current?.click();
+                  }
+                }}
+                className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-dashed px-4 py-3.5 transition ${
+                  isDragging
+                    ? "border-indigo-400 bg-indigo-500/10"
+                    : "border-slate-700 bg-slate-950/60 hover:border-indigo-500/60 hover:bg-slate-950"
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-indigo-500/15 text-indigo-400">
+                    {isExtractingFile ? (
+                      <Loader2 className="h-5 w-5 animate-spin" />
+                    ) : (
+                      <Upload className="h-5 w-5" />
+                    )}
                   </div>
-                ) : (
-                  <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-3.5">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-indigo-500/15 text-indigo-400">
-                          <FileText className="h-5 w-5" />
-                        </div>
-                        <div className="min-w-0">
-                          <p className="truncate text-sm font-semibold text-white">
-                            {pdfMeta.fileName}
-                          </p>
-                          <p className="text-xs text-slate-400">
-                            {pdfMeta.numPages} sayfa ·{" "}
-                            {formatBytes(pdfMeta.fileSize)}
-                          </p>
-                        </div>
-                      </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-white">
+                      {isExtractingFile
+                        ? "Dosya okunuyor..."
+                        : "PDF veya TXT / MD dosyası yükle (isteğe bağlı)"}
+                    </p>
+                    <p className="text-xs text-slate-400">
+                      Dosya seçmek için dokunun veya aşağıdaki kutuya doğrudan
+                      metin yapıştırın
+                    </p>
+                  </div>
+                </div>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="application/pdf,text/plain,text/markdown,.pdf,.txt,.md"
+                  className="hidden"
+                  onChange={(e) =>
+                    void handleFileSelected(e.target.files?.[0] ?? null)
+                  }
+                />
+              </div>
+            ) : (
+              <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-3.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-indigo-500/15 text-indigo-400">
+                      <FileText className="h-5 w-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-semibold text-white">
+                        {docMeta.fileName}
+                      </p>
+                      <p className="text-xs text-slate-400">
+                        {docMeta.kind === "pdf" && docMeta.numPages
+                          ? `${docMeta.numPages} sayfa · `
+                          : "Metin dosyası · "}
+                        {formatBytes(docMeta.fileSize)}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isProcessing || isExtractingFile}
+                    onClick={clearUploadedFile}
+                    className="rounded-lg p-2 text-slate-400 transition hover:bg-slate-800 hover:text-rose-400"
+                    title="Dosyayı kaldır"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+
+                {/* Page Range Selector for Multi-page PDFs */}
+                {docMeta.kind === "pdf" &&
+                  docMeta.numPages &&
+                  docMeta.numPages > 1 && (
+                    <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-3">
+                      <span className="text-xs text-slate-400">
+                        Sayfa aralığı:
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={docMeta.numPages}
+                        value={startPage}
+                        disabled={isProcessing || isExtractingFile}
+                        onChange={(e) =>
+                          setStartPage(
+                            Math.max(
+                              1,
+                              Number.parseInt(e.target.value, 10) || 1
+                            )
+                          )
+                        }
+                        className="w-16 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-center text-xs text-white focus:border-indigo-500 focus:outline-none"
+                      />
+                      <span className="text-xs text-slate-500">–</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={docMeta.numPages}
+                        value={endPage}
+                        disabled={isProcessing || isExtractingFile}
+                        onChange={(e) =>
+                          setEndPage(
+                            Math.min(
+                              docMeta.numPages ?? 1,
+                              Number.parseInt(e.target.value, 10) ||
+                                (docMeta.numPages ?? 1)
+                            )
+                          )
+                        }
+                        className="w-16 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-center text-xs text-white focus:border-indigo-500 focus:outline-none"
+                      />
                       <button
                         type="button"
-                        disabled={isProcessing || isExtractingPdf}
-                        onClick={clearPdf}
-                        className="rounded-lg p-2 text-slate-400 transition hover:bg-slate-800 hover:text-rose-400"
-                        title="PDF'yi kaldır"
+                        disabled={isProcessing || isExtractingFile}
+                        onClick={() => void handleReExtractRange()}
+                        className="rounded-lg bg-slate-800 px-3 py-1 text-xs font-medium text-indigo-300 transition hover:bg-slate-700 disabled:opacity-50"
                       >
-                        <Trash2 className="h-4 w-4" />
+                        Aralığı Uygula
                       </button>
                     </div>
+                  )}
 
-                    {/* Page Range Selector for Long PDFs */}
-                    {pdfMeta.numPages > 1 && (
-                      <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-3">
-                        <span className="text-xs text-slate-400">
-                          Sayfa aralığı:
-                        </span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={pdfMeta.numPages}
-                          value={startPage}
-                          disabled={isProcessing || isExtractingPdf}
-                          onChange={(e) =>
-                            setStartPage(
-                              Math.max(1, Number.parseInt(e.target.value, 10) || 1)
-                            )
-                          }
-                          className="w-16 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-center text-xs text-white focus:border-indigo-500 focus:outline-none"
-                        />
-                        <span className="text-xs text-slate-500">–</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={pdfMeta.numPages}
-                          value={endPage}
-                          disabled={isProcessing || isExtractingPdf}
-                          onChange={(e) =>
-                            setEndPage(
-                              Math.min(
-                                pdfMeta.numPages,
-                                Number.parseInt(e.target.value, 10) ||
-                                  pdfMeta.numPages
-                              )
-                            )
-                          }
-                          className="w-16 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-center text-xs text-white focus:border-indigo-500 focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          disabled={isProcessing || isExtractingPdf}
-                          onClick={() => void handleReExtractRange()}
-                          className="rounded-lg bg-slate-800 px-3 py-1 text-xs font-medium text-indigo-300 transition hover:bg-slate-700 disabled:opacity-50"
-                        >
-                          Aralığı Uygula
-                        </button>
-                      </div>
-                    )}
-
-                    {isExtractingPdf && pdfProgress && (
-                      <div className="mt-3 text-xs text-indigo-300">
-                        Sayfa {pdfProgress.current} / {pdfProgress.total}{" "}
-                        çıkarılıyor...
-                      </div>
-                    )}
+                {isExtractingFile && pdfProgress && (
+                  <div className="mt-3 text-xs text-indigo-300">
+                    Sayfa {pdfProgress.current} / {pdfProgress.total}{" "}
+                    çıkarılıyor...
                   </div>
                 )}
               </div>
             )}
 
-            {/* Textarea (Always visible when in text tab, or after PDF extraction so user can inspect/edit) */}
-            {(activeTab === "text" || sourceText.length > 0) && (
-              <div>
-                <div className="mb-1.5 flex items-center justify-between">
-                  <label
-                    htmlFor="source-text"
-                    className="text-xs font-medium text-slate-400"
+            {/* Always-Visible Textarea + Quick Paste / Clear Controls */}
+            <div>
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="source-text"
+                  className="text-xs font-medium text-slate-300"
+                >
+                  {docMeta
+                    ? "Dosyadan Çıkarılan Metin (düzenleyebilirsiniz)"
+                    : mode === "en-to-tr"
+                      ? "İngilizce Metin"
+                      : "Türkçe Metin"}
+                </label>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => void handlePasteFromClipboard()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:border-indigo-500/60 hover:text-white disabled:opacity-50"
                   >
-                    {activeTab === "pdf"
-                      ? "PDF'den Çıkarılan Metin (isterseniz düzenleyebilirsiniz)"
-                      : mode === "en-to-tr"
-                        ? "İngilizce Metin"
-                        : "Türkçe Metin"}
-                  </label>
+                    <ClipboardPaste className="h-3.5 w-3.5 text-indigo-400" />
+                    Panodan Yapıştır
+                  </button>
                   {sourceText.length > 0 && !isProcessing && (
                     <button
                       type="button"
-                      onClick={() => setSourceText("")}
-                      className="text-xs text-slate-500 hover:text-rose-400"
+                      onClick={() => {
+                        setSourceText("");
+                        setDocMeta(null);
+                        setPdfFile(null);
+                        if (fileInputRef.current) {
+                          fileInputRef.current.value = "";
+                        }
+                      }}
+                      className="rounded-lg px-2 py-1 text-xs text-slate-400 transition hover:bg-slate-800 hover:text-rose-400"
                     >
                       Temizle
                     </button>
                   )}
                 </div>
-                <textarea
-                  id="source-text"
-                  rows={activeTab === "pdf" ? 5 : 7}
-                  disabled={isProcessing}
-                  value={sourceText}
-                  onChange={(e) => setSourceText(e.target.value)}
-                  placeholder={
-                    mode === "en-to-tr"
-                      ? "İngilizce metninizi buraya yapıştırın..."
-                      : "Türkçe metninizi buraya yapıştırın..."
-                  }
-                  className="w-full rounded-xl border border-slate-800 bg-slate-950/80 p-3.5 text-sm leading-relaxed text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
-                />
-                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-                  <span>
-                    {sourceText.length.toLocaleString("tr-TR")} karakter ·{" "}
-                    {chunksPreview.length} parça
-                  </span>
-                  <span>Tahmini ses süresi: {estimatedDuration}</span>
-                </div>
               </div>
-            )}
+
+              <textarea
+                id="source-text"
+                rows={8}
+                disabled={isProcessing}
+                value={sourceText}
+                onChange={(e) => setSourceText(e.target.value)}
+                placeholder={
+                  mode === "en-to-tr"
+                    ? "İngilizce metni veya uzun makaleyi doğrudan buraya yazın / yapıştırın (veya yukarıdan PDF / TXT yükleyin)..."
+                    : "Türkçe metni veya uzun makaleyi doğrudan buraya yazın / yapıştırın (veya yukarıdan PDF / TXT yükleyin)..."
+                }
+                className="w-full rounded-xl border border-slate-800 bg-slate-950/90 p-3.5 text-sm leading-relaxed text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
+              />
+
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                <span>
+                  {sourceText.length.toLocaleString("tr-TR")} karakter ·{" "}
+                  {chunksPreview.length} parça
+                </span>
+                <span>Tahmini ses süresi: {estimatedDuration}</span>
+              </div>
+            </div>
           </section>
 
           {/* Voice & Speed Settings */}
@@ -743,7 +818,7 @@ export default function TtsStudio() {
             {!isProcessing ? (
               <button
                 type="button"
-                disabled={isExtractingPdf || !sourceText.trim()}
+                disabled={isExtractingFile || !sourceText.trim()}
                 onClick={() => void handleGenerate()}
                 className="flex w-full items-center justify-center gap-2 rounded-2xl bg-indigo-600 px-6 py-4 text-base font-semibold text-white shadow-lg shadow-indigo-600/20 transition hover:bg-indigo-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 disabled:shadow-none"
               >
@@ -856,7 +931,8 @@ export default function TtsStudio() {
         </main>
 
         <footer className="mt-8 text-center text-xs text-slate-500">
-          PDF ayrıştırma ve MP3 birleştirme doğrudan cihazınızda yapılır.
+          Metin &amp; PDF ayrıştırma ve MP3 birleştirme doğrudan cihazınızda
+          yapılır.
         </footer>
       </div>
     </div>
