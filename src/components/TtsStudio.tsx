@@ -11,6 +11,7 @@ import {
   Headphones,
   Languages,
   Loader2,
+  Play,
   Sparkles,
   Square,
   Trash2,
@@ -30,7 +31,13 @@ import {
 } from "@/lib/pdf-extractor";
 
 type Mode = "en-to-tr" | "tr-direct";
-type VoiceId = "tr-TR-EmelNeural" | "tr-TR-AhmetNeural";
+type VoiceId =
+  | "en-US-BrianMultilingualNeural"
+  | "en-US-AvaMultilingualNeural"
+  | "de-DE-FlorianMultilingualNeural"
+  | "de-DE-SeraphinaMultilingualNeural"
+  | "tr-TR-EmelNeural"
+  | "tr-TR-AhmetNeural";
 
 interface UploadedDocMeta {
   kind: "pdf" | "text";
@@ -40,17 +47,70 @@ interface UploadedDocMeta {
 }
 
 const SPEED_OPTIONS = [
-  { label: "0.85x", rate: "-15%", multiplier: 0.85 },
+  { label: "0.9x", rate: "-10%", multiplier: 0.9 },
   { label: "1.0x", rate: "+0%", multiplier: 1.0 },
-  { label: "1.15x", rate: "+15%", multiplier: 1.15 },
+  { label: "1.1x", rate: "+10%", multiplier: 1.1 },
   { label: "1.25x", rate: "+25%", multiplier: 1.25 },
   { label: "1.4x", rate: "+40%", multiplier: 1.4 },
 ] as const;
 
-const VOICE_OPTIONS: { id: VoiceId; name: string; desc: string }[] = [
-  { id: "tr-TR-EmelNeural", name: "Emel", desc: "Kadın · Doğal Nöral Ses" },
-  { id: "tr-TR-AhmetNeural", name: "Ahmet", desc: "Erkek · Doğal Nöral Ses" },
+const TONE_OPTIONS = [
+  { label: "Podcast · Sıcak", pitch: "-3Hz" },
+  { label: "Doğal · Dengeli", pitch: "+0Hz" },
+  { label: "Canlı · Dinamik", pitch: "+2Hz" },
+] as const;
+
+const VOICE_OPTIONS: {
+  id: VoiceId;
+  shortSlug: string;
+  name: string;
+  desc: string;
+  badge?: string;
+}[] = [
+  {
+    id: "en-US-BrianMultilingualNeural",
+    shortSlug: "brian",
+    name: "Brian",
+    desc: "Erkek · Sıcak Sohbet Tonu",
+    badge: "Podcast",
+  },
+  {
+    id: "en-US-AvaMultilingualNeural",
+    shortSlug: "ava",
+    name: "Ava",
+    desc: "Kadın · Akıcı Anlatıcı",
+    badge: "Podcast",
+  },
+  {
+    id: "de-DE-FlorianMultilingualNeural",
+    shortSlug: "florian",
+    name: "Florian",
+    desc: "Erkek · Tok Belgesel Tonu",
+    badge: "Podcast",
+  },
+  {
+    id: "de-DE-SeraphinaMultilingualNeural",
+    shortSlug: "seraphina",
+    name: "Seraphina",
+    desc: "Kadın · Vurgulu Hikâye",
+    badge: "Podcast",
+  },
+  {
+    id: "tr-TR-EmelNeural",
+    shortSlug: "emel",
+    name: "Emel",
+    desc: "Kadın · Klasik Türkçe",
+  },
+  {
+    id: "tr-TR-AhmetNeural",
+    shortSlug: "ahmet",
+    name: "Ahmet",
+    desc: "Erkek · Klasik Türkçe",
+  },
 ];
+
+const PREVIEW_SAMPLE_TEXT =
+  "Merhaba! Bugünkü bölümümüzde bu metni birlikte, keyifli bir sohbet havasında dinleyeceğiz.";
 
 function slugifyText(input: string, maxLen = 42): string {
   return (
@@ -83,8 +143,17 @@ function buildAudioBaseName(
 
 export default function TtsStudio() {
   const [mode, setMode] = useState<Mode>("en-to-tr");
-  const [voice, setVoice] = useState<VoiceId>("tr-TR-EmelNeural");
+  const [voice, setVoice] = useState<VoiceId>("en-US-BrianMultilingualNeural");
   const [speedIndex, setSpeedIndex] = useState<number>(1);
+  const [toneIndex, setToneIndex] = useState<number>(0);
+  const [podcastClean, setPodcastClean] = useState<boolean>(true);
+
+  // Voice sample preview state
+  const [previewingVoice, setPreviewingVoice] = useState<VoiceId | null>(null);
+  const [loadingPreviewVoice, setLoadingPreviewVoice] =
+    useState<VoiceId | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const previewUrlRef = useRef<string | null>(null);
 
   // File (PDF / TXT / MD) state
   const [pdfFile, setPdfFile] = useState<File | null>(null);
@@ -118,10 +187,11 @@ export default function TtsStudio() {
   const [isPartialAudio, setIsPartialAudio] = useState<boolean>(false);
 
   const selectedSpeed = SPEED_OPTIONS[speedIndex];
+  const selectedTone = TONE_OPTIONS[toneIndex];
 
   const chunksPreview = useMemo(
-    () => splitIntoChunks(sourceText, 1400),
-    [sourceText]
+    () => splitIntoChunks(sourceText, 1400, podcastClean),
+    [sourceText, podcastClean]
   );
 
   const estimatedDuration = useMemo(
@@ -129,12 +199,92 @@ export default function TtsStudio() {
     [sourceText.length, selectedSpeed.multiplier]
   );
 
-  // Cleanup object URL on unmount or replacement
+  // Cleanup object URLs on unmount or replacement
   useEffect(() => {
     return () => {
       if (audioUrl) URL.revokeObjectURL(audioUrl);
     };
   }, [audioUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (previewAudioRef.current) {
+        previewAudioRef.current.pause();
+      }
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+      }
+    };
+  }, []);
+
+  const stopPreviewAudio = () => {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current = null;
+    }
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+    setPreviewingVoice(null);
+  };
+
+  const handleVoicePreview = async (
+    e: React.MouseEvent,
+    targetVoice: VoiceId
+  ) => {
+    e.stopPropagation();
+
+    if (previewingVoice === targetVoice) {
+      stopPreviewAudio();
+      return;
+    }
+
+    stopPreviewAudio();
+    setLoadingPreviewVoice(targetVoice);
+
+    try {
+      const res = await fetch("/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: PREVIEW_SAMPLE_TEXT,
+          voice: targetVoice,
+          rate: selectedSpeed.rate,
+          pitch: selectedTone.pitch,
+        }),
+      });
+
+      if (!res.ok) {
+        throw new Error("Ses önizlemesi alınamadı.");
+      }
+
+      const buf = await res.arrayBuffer();
+      const blob = new Blob([buf], { type: "audio/mpeg" });
+      const url = URL.createObjectURL(blob);
+      previewUrlRef.current = url;
+
+      const audio = new Audio(url);
+      previewAudioRef.current = audio;
+      setPreviewingVoice(targetVoice);
+
+      audio.onended = () => {
+        stopPreviewAudio();
+      };
+      audio.onerror = () => {
+        stopPreviewAudio();
+      };
+
+      await audio.play();
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Önizleme oynatılamadı."
+      );
+      stopPreviewAudio();
+    } finally {
+      setLoadingPreviewVoice(null);
+    }
+  };
 
   const handleFileSelected = async (file: File | null) => {
     if (!file) return;
@@ -186,7 +336,6 @@ export default function TtsStudio() {
           setSourceText(extracted);
         }
       } else {
-        // Plain text / Markdown file
         const raw = await file.text();
         const cleaned = normalizeText(raw);
         setPdfFile(null);
@@ -282,11 +431,14 @@ export default function TtsStudio() {
   };
 
   const handleGenerate = async () => {
+    stopPreviewAudio();
     setErrorMessage(null);
-    const chunks = splitIntoChunks(sourceText, 1400);
+    const chunks = splitIntoChunks(sourceText, 1400, podcastClean);
 
     if (chunks.length === 0) {
-      setErrorMessage("Lütfen metin kutusuna bir metin girin veya dosya yükleyin.");
+      setErrorMessage(
+        "Lütfen metin kutusuna bir metin girin veya dosya yükleyin."
+      );
       return;
     }
 
@@ -344,7 +496,7 @@ export default function TtsStudio() {
         if (controller.signal.aborted) break;
 
         setProcessStatus(
-          `Parça ${i + 1} / ${chunks.length} seslendiriliyor...`
+          `Parça ${i + 1} / ${chunks.length} seslendiriliyor (96 kbps HD)...`
         );
 
         const ttsRes = await fetch("/api/tts", {
@@ -354,6 +506,7 @@ export default function TtsStudio() {
             text: textForTts,
             voice,
             rate: selectedSpeed.rate,
+            pitch: selectedTone.pitch,
           }),
           signal: controller.signal,
         });
@@ -376,7 +529,8 @@ export default function TtsStudio() {
         const mergedBlob = new Blob(audioParts, { type: "audio/mpeg" });
         const url = URL.createObjectURL(mergedBlob);
         const baseName = buildAudioBaseName(docMeta, sourceText);
-        const voiceShort = voice === "tr-TR-EmelNeural" ? "emel" : "ahmet";
+        const voiceShort =
+          VOICE_OPTIONS.find((v) => v.id === voice)?.shortSlug ?? "ses";
         const rangeSuffix =
           docMeta?.kind === "pdf" &&
           docMeta.numPages &&
@@ -446,14 +600,14 @@ export default function TtsStudio() {
         <header className="mb-6 text-center sm:mb-8">
           <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-3 py-1 text-xs font-medium text-indigo-300">
             <Headphones className="h-3.5 w-3.5" />
-            Ücretsiz · Metin &amp; PDF → Türkçe MP3
+            Ücretsiz · 96 kbps Podcast Ses Kalitesi
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-white sm:text-4xl">
             Sesli Okuyucu
           </h1>
           <p className="mt-2 text-sm text-slate-400 sm:text-base">
             İster doğrudan metin yapıştırın, ister PDF / TXT dosyası yükleyin;
-            Türkçeye çevirip veya direkt seslendirip MP3 olarak indirin.
+            doğal podcast sesleriyle Türkçeye çevirip MP3 olarak indirin.
           </p>
         </header>
 
@@ -529,9 +683,16 @@ export default function TtsStudio() {
               <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
                 2. Metin Girin veya Dosya Yükleyin
               </span>
-              <span className="text-xs text-slate-500">
-                Uzun metinler otomatik parçalara bölünür
-              </span>
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
+                <input
+                  type="checkbox"
+                  checked={podcastClean}
+                  disabled={isProcessing}
+                  onChange={(e) => setPodcastClean(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-700 bg-slate-900 text-indigo-500 focus:ring-indigo-500"
+                />
+                Akıllı dinleme temizliği (URL, [1] referans, sayfa no gizle)
+              </label>
             </div>
 
             {/* File Upload Bar / Loaded File Card */}
@@ -747,33 +908,108 @@ export default function TtsStudio() {
             </div>
           </section>
 
-          {/* Voice & Speed Settings */}
-          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:p-5">
-            <label className="mb-3 block text-xs font-semibold uppercase tracking-wider text-slate-400">
-              3. Ses ve Konuşma Hızı
-            </label>
+          {/* Voice, Tone & Speed Settings */}
+          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400">
+                3. Ses, Tonlama ve Hız
+              </label>
+              <span className="text-[11px] text-slate-400">
+                ▶ ikonuna dokunarak sesi deneyin
+              </span>
+            </div>
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              {/* Voice */}
-              <div className="space-y-2">
-                <span className="block text-xs text-slate-400">Ses Seçimi</span>
-                <div className="grid grid-cols-2 gap-2">
-                  {VOICE_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      disabled={isProcessing}
-                      onClick={() => setVoice(opt.id)}
-                      className={`rounded-xl border px-3 py-2.5 text-left transition ${
-                        voice === opt.id
-                          ? "border-indigo-500 bg-indigo-500/15 text-white"
-                          : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
-                      }`}
-                    >
-                      <div className="text-sm font-semibold">{opt.name}</div>
-                      <div className="text-[11px] text-slate-400">
+            {/* Voice Grid */}
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {VOICE_OPTIONS.map((opt) => {
+                const isSelected = voice === opt.id;
+                const isLoadingPrev = loadingPreviewVoice === opt.id;
+                const isPlayingPrev = previewingVoice === opt.id;
+
+                return (
+                  <div
+                    key={opt.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      if (!isProcessing) setVoice(opt.id);
+                    }}
+                    onKeyDown={(e) => {
+                      if (
+                        !isProcessing &&
+                        (e.key === "Enter" || e.key === " ")
+                      ) {
+                        e.preventDefault();
+                        setVoice(opt.id);
+                      }
+                    }}
+                    className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 transition ${
+                      isSelected
+                        ? "border-indigo-500 bg-indigo-500/15 text-white shadow-sm shadow-indigo-500/10"
+                        : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-semibold">
+                          {opt.name}
+                        </span>
+                        {opt.badge && (
+                          <span className="rounded-full bg-indigo-500/20 px-2 py-0.5 text-[10px] font-semibold text-indigo-300">
+                            {opt.badge}
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate text-xs text-slate-400">
                         {opt.desc}
                       </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={isProcessing || isLoadingPrev}
+                      onClick={(e) => void handleVoicePreview(e, opt.id)}
+                      title="Bu sesi önizle"
+                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition ${
+                        isPlayingPrev
+                          ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-300"
+                          : "border-slate-700 bg-slate-900 text-slate-300 hover:border-indigo-400 hover:text-white"
+                      }`}
+                    >
+                      {isLoadingPrev ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : isPlayingPrev ? (
+                        <Square className="h-3 w-3 fill-current" />
+                      ) : (
+                        <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
+                      )}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Tone & Speed Row */}
+            <div className="grid grid-cols-1 gap-4 pt-1 sm:grid-cols-2">
+              {/* Tone */}
+              <div className="space-y-2">
+                <span className="block text-xs text-slate-400">
+                  Okuma Tarzı / Ton
+                </span>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {TONE_OPTIONS.map((opt, idx) => (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() => setToneIndex(idx)}
+                      className={`rounded-xl border px-2 py-2 text-center text-xs font-semibold transition ${
+                        toneIndex === idx
+                          ? "border-indigo-500 bg-indigo-500/20 text-white"
+                          : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                      }`}
+                    >
+                      {opt.label}
                     </button>
                   ))}
                 </div>
@@ -791,7 +1027,7 @@ export default function TtsStudio() {
                       type="button"
                       disabled={isProcessing}
                       onClick={() => setSpeedIndex(idx)}
-                      className={`rounded-xl border py-2.5 text-center text-xs font-semibold transition ${
+                      className={`rounded-xl border py-2 text-center text-xs font-semibold transition ${
                         speedIndex === idx
                           ? "border-indigo-500 bg-indigo-500/20 text-white"
                           : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
@@ -866,7 +1102,7 @@ export default function TtsStudio() {
                   <h2 className="text-base font-semibold text-emerald-300">
                     {isPartialAudio
                       ? "Kısmi MP3 Hazır"
-                      : "MP3 Dosyanız Hazır"}
+                      : "MP3 Dosyanız Hazır (96 kbps HD)"}
                   </h2>
                   <p className="text-xs text-slate-400">
                     {audioFileName} · {formatBytes(audioSize)}

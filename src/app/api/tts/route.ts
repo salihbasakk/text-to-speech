@@ -3,8 +3,18 @@ import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 
 export const maxDuration = 60;
 
-const ALLOWED_VOICES = new Set(["tr-TR-EmelNeural", "tr-TR-AhmetNeural"]);
+const ALLOWED_VOICES = new Set([
+  "en-US-BrianMultilingualNeural",
+  "en-US-AvaMultilingualNeural",
+  "de-DE-FlorianMultilingualNeural",
+  "de-DE-SeraphinaMultilingualNeural",
+  "en-US-EmmaMultilingualNeural",
+  "tr-TR-EmelNeural",
+  "tr-TR-AhmetNeural",
+]);
+
 const RATE_REGEX = /^[+-]\d{1,2}%$/;
+const PITCH_REGEX = /^[+-]\d{1,2}Hz$/;
 const MAX_CHUNK_LENGTH = 4000;
 
 function sanitizeForTts(input: string): string {
@@ -14,6 +24,8 @@ function sanitizeForTts(input: string): string {
     // Replace XML-breaking characters with safe equivalents
     .replace(/&/g, " ve ")
     .replace(/[<>]/g, " ")
+    // Preserve paragraph breathing feel by turning double newlines into sentence pauses
+    .replace(/\n{2,}/g, " ... ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -21,7 +33,8 @@ function sanitizeForTts(input: string): string {
 async function synthesizeChunk(
   text: string,
   voice: string,
-  rate: string
+  rate: string,
+  pitch: string
 ): Promise<Buffer> {
   const tts = new MsEdgeTTS({
     connectionTimeoutMs: 15000,
@@ -29,12 +42,14 @@ async function synthesizeChunk(
   });
 
   try {
+    const isMultilingual = voice.includes("Multilingual");
     await tts.setMetadata(
       voice,
-      OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3
+      OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
+      isMultilingual ? { voiceLocale: "tr-TR" } : undefined
     );
 
-    const { audioStream } = tts.toStream(text, { rate });
+    const { audioStream } = tts.toStream(text, { rate, pitch });
     const chunks: Buffer[] = [];
 
     for await (const chunk of audioStream) {
@@ -57,6 +72,7 @@ export async function POST(request: Request) {
       text?: unknown;
       voice?: unknown;
       rate?: unknown;
+      pitch?: unknown;
     };
 
     if (typeof body.text !== "string" || !body.text.trim()) {
@@ -86,19 +102,24 @@ export async function POST(request: Request) {
     const voice =
       typeof body.voice === "string" && ALLOWED_VOICES.has(body.voice)
         ? body.voice
-        : "tr-TR-EmelNeural";
+        : "en-US-BrianMultilingualNeural";
 
     const rate =
       typeof body.rate === "string" && RATE_REGEX.test(body.rate)
         ? body.rate
         : "+0%";
 
+    const pitch =
+      typeof body.pitch === "string" && PITCH_REGEX.test(body.pitch)
+        ? body.pitch
+        : "-2Hz";
+
     let audioBuffer: Buffer | null = null;
     let lastError: unknown = null;
 
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        audioBuffer = await synthesizeChunk(cleanText, voice, rate);
+        audioBuffer = await synthesizeChunk(cleanText, voice, rate, pitch);
         lastError = null;
         break;
       } catch (err) {

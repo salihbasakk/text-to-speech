@@ -18,11 +18,95 @@ export function normalizeText(raw: string): string {
 }
 
 /**
+ * Clean academic/article noise (URLs, numeric citations like [12], standalone page
+ * numbers, markdown symbols) and add natural pauses after headings so speech flows
+ * smoothly like an audiobook or podcast.
+ */
+export function cleanForPodcastListening(raw: string): string {
+  const lines = raw
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n");
+
+  const cleanedLines: string[] = [];
+
+  for (const rawLine of lines) {
+    let line = rawLine.trim();
+    if (!line) {
+      cleanedLines.push("");
+      continue;
+    }
+
+    // Skip standalone page numbers or "Page 3 of 12" / "Sayfa 4" headers/footers
+    if (/^\d{1,4}$/.test(line)) continue;
+    if (/^(page|sayfa)\s+\d+(\s*(\/|of)\s*\d+)?$/i.test(line)) continue;
+
+    // Remove markdown heading hashes, bold/italic markers, and decorative dividers
+    if (/^[-=_*]{3,}$/.test(line)) continue;
+    const wasHeading = /^#{1,6}\s+/.test(line);
+    line = line
+      .replace(/^#{1,6}\s+/, "")
+      .replace(/^[•▪▫◦‣►▸\-*]\s+/, "")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/\*([^*]+)\*/g, "$1")
+      .replace(/__([^_]+)__/g, "$1")
+      // Strip raw URLs so TTS doesn't spell out "https://..."
+      .replace(/https?:\/\/\S+/gi, "")
+      .replace(/www\.\S+/gi, "")
+      // Strip bracketed numeric references like [1], [2, 5], [10-14]
+      .replace(/\[\s*\d+(?:\s*[-,–]\s*\d+)*\s*\]/g, "")
+      // Strip author-year academic citations like (Smith et al., 2022)
+      .replace(/\([A-Z][A-Za-zÇĞİÖŞÜçğıöşü\s&]+et al\.?,?\s*\d{4}[a-z]?\)/g, "")
+      .replace(/[ \t]{2,}/g, " ")
+      .trim();
+
+    if (!line) continue;
+
+    // Add natural sentence break after short title/heading lines without punctuation
+    if (
+      (wasHeading || (line.length <= 75 && /^[A-ZÇĞİÖŞÜ0-9]/.test(line))) &&
+      !/[.!?:;…]$/.test(line)
+    ) {
+      // Only treat as heading if next/prev context makes it standalone; safe in line pass
+      if (wasHeading) {
+        line += ".";
+      }
+    }
+
+    cleanedLines.push(line);
+  }
+
+  // Also ensure standalone short paragraphs (headings in PDFs) end with a pause
+  const paragraphs = normalizeText(cleanedLines.join("\n"))
+    .split(/\n{2,}/)
+    .map((p) => {
+      const trimmed = p.trim();
+      if (
+        trimmed.length > 0 &&
+        trimmed.length <= 80 &&
+        !/[.!?:;…,]$/.test(trimmed)
+      ) {
+        return `${trimmed}.`;
+      }
+      return trimmed;
+    })
+    .filter(Boolean);
+
+  return paragraphs.join("\n\n");
+}
+
+/**
  * Split long text into natural sentence/paragraph chunks that stay safely
  * under Vercel's per-request timeout and payload size limits.
  */
-export function splitIntoChunks(rawText: string, maxChars = 1400): string[] {
-  const text = normalizeText(rawText);
+export function splitIntoChunks(
+  rawText: string,
+  maxChars = 1400,
+  podcastClean = false
+): string[] {
+  const text = podcastClean
+    ? cleanForPodcastListening(rawText)
+    : normalizeText(rawText);
   if (!text) return [];
   if (text.length <= maxChars) return [text];
 
