@@ -61,44 +61,50 @@ const TONE_OPTIONS = [
 
 const VOICE_OPTIONS: {
   id: VoiceId;
+  gender: "female" | "male";
   shortSlug: string;
   name: string;
   desc: string;
   badge?: string;
 }[] = [
   {
-    id: "tr-TR-AhmetNeural",
-    shortSlug: "ahmet",
-    name: "Ahmet",
-    desc: "Erkek · Tam Türkçe Telaffuz",
-    badge: "Anadil TR",
-  },
-  {
     id: "tr-TR-EmelNeural",
+    gender: "female",
     shortSlug: "emel",
     name: "Emel",
-    desc: "Kadın · Tam Türkçe Telaffuz",
+    desc: "Tam Türkçe Telaffuz",
     badge: "Anadil TR",
-  },
-  {
-    id: "en-US-BrianMultilingualNeural",
-    shortSlug: "brian",
-    name: "Brian",
-    desc: "Erkek · Sıcak Sohbet Tonu",
-    badge: "Podcast",
   },
   {
     id: "en-US-AvaMultilingualNeural",
+    gender: "female",
     shortSlug: "ava",
     name: "Ava",
-    desc: "Kadın · Akıcı Anlatıcı",
+    desc: "Akıcı Anlatıcı",
     badge: "Podcast",
   },
   {
     id: "en-US-EmmaMultilingualNeural",
+    gender: "female",
     shortSlug: "emma",
     name: "Emma",
-    desc: "Kadın · Yumuşak Sohbet Tonu",
+    desc: "Yumuşak Sohbet Tonu",
+    badge: "Podcast",
+  },
+  {
+    id: "tr-TR-AhmetNeural",
+    gender: "male",
+    shortSlug: "ahmet",
+    name: "Ahmet",
+    desc: "Tam Türkçe Telaffuz",
+    badge: "Anadil TR",
+  },
+  {
+    id: "en-US-BrianMultilingualNeural",
+    gender: "male",
+    shortSlug: "brian",
+    name: "Brian",
+    desc: "Sıcak Sohbet Tonu",
     badge: "Podcast",
   },
 ];
@@ -913,74 +919,87 @@ export default function TtsStudio() {
               </span>
             </div>
 
-            {/* Voice Grid */}
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              {VOICE_OPTIONS.map((opt) => {
-                const isSelected = voice === opt.id;
-                const isLoadingPrev = loadingPreviewVoice === opt.id;
-                const isPlayingPrev = previewingVoice === opt.id;
+            {/* Voice Columns: Left = Female, Right = Male */}
+            <div className="grid grid-cols-2 gap-2.5 sm:gap-3.5">
+              {(["female", "male"] as const).map((genderGroup) => (
+                <div key={genderGroup} className="space-y-2">
+                  <span className="block text-xs font-medium text-slate-400">
+                    {genderGroup === "female"
+                      ? "Kadın Sesleri"
+                      : "Erkek Sesleri"}
+                  </span>
+                  <div className="space-y-2">
+                    {VOICE_OPTIONS.filter(
+                      (opt) => opt.gender === genderGroup
+                    ).map((opt) => {
+                      const isSelected = voice === opt.id;
+                      const isLoadingPrev = loadingPreviewVoice === opt.id;
+                      const isPlayingPrev = previewingVoice === opt.id;
 
-                return (
-                  <div
-                    key={opt.id}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => {
-                      if (!isProcessing) setVoice(opt.id);
-                    }}
-                    onKeyDown={(e) => {
-                      if (
-                        !isProcessing &&
-                        (e.key === "Enter" || e.key === " ")
-                      ) {
-                        e.preventDefault();
-                        setVoice(opt.id);
-                      }
-                    }}
-                    className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 transition ${
-                      isSelected
-                        ? "border-indigo-500 bg-indigo-500/15 text-white shadow-sm shadow-indigo-500/10"
-                        : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-semibold">
-                          {opt.name}
-                        </span>
-                        {opt.badge && (
-                          <span className="rounded-full bg-indigo-500/20 px-2 py-0.5 text-[10px] font-semibold text-indigo-300">
-                            {opt.badge}
-                          </span>
-                        )}
-                      </div>
-                      <div className="truncate text-xs text-slate-400">
-                        {opt.desc}
-                      </div>
-                    </div>
+                      return (
+                        <div
+                          key={opt.id}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => {
+                            if (!isProcessing) setVoice(opt.id);
+                          }}
+                          onKeyDown={(e) => {
+                            if (
+                              !isProcessing &&
+                              (e.key === "Enter" || e.key === " ")
+                            ) {
+                              e.preventDefault();
+                              setVoice(opt.id);
+                            }
+                          }}
+                          className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-2.5 py-2.5 sm:px-3.5 transition ${
+                            isSelected
+                              ? "border-indigo-500 bg-indigo-500/15 text-white shadow-sm shadow-indigo-500/10"
+                              : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-sm font-semibold">
+                                {opt.name}
+                              </span>
+                              {opt.badge && (
+                                <span className="rounded-full bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-300">
+                                  {opt.badge}
+                                </span>
+                              )}
+                            </div>
+                            <div className="truncate text-[11px] sm:text-xs text-slate-400">
+                              {opt.desc}
+                            </div>
+                          </div>
 
-                    <button
-                      type="button"
-                      disabled={isProcessing || isLoadingPrev}
-                      onClick={(e) => void handleVoicePreview(e, opt.id)}
-                      title="Bu sesi önizle"
-                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition ${
-                        isPlayingPrev
-                          ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-300"
-                          : "border-slate-700 bg-slate-900 text-slate-300 hover:border-indigo-400 hover:text-white"
-                      }`}
-                    >
-                      {isLoadingPrev ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : isPlayingPrev ? (
-                        <Square className="h-3 w-3 fill-current" />
-                      ) : (
-                        <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
-                      )}
-                    </button>
+                          <button
+                            type="button"
+                            disabled={isProcessing || isLoadingPrev}
+                            onClick={(e) => void handleVoicePreview(e, opt.id)}
+                            title="Bu sesi önizle"
+                            className={`flex h-7 w-7 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-lg border transition ${
+                              isPlayingPrev
+                                ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-300"
+                                : "border-slate-700 bg-slate-900 text-slate-300 hover:border-indigo-400 hover:text-white"
+                            }`}
+                          >
+                            {isLoadingPrev ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : isPlayingPrev ? (
+                              <Square className="h-3 w-3 fill-current" />
+                            ) : (
+                              <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
+                            )}
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
-                );
-              })}
+                </div>
+              ))}
             </div>
 
             {/* Tone & Speed Row */}
