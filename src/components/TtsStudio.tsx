@@ -11,6 +11,7 @@ import {
   Headphones,
   Languages,
   Loader2,
+  Mic2,
   Play,
   Sparkles,
   Square,
@@ -19,6 +20,7 @@ import {
   Volume2,
 } from "lucide-react";
 import {
+  cleanForPodcastListening,
   estimateAudioMinutes,
   formatBytes,
   normalizeText,
@@ -29,8 +31,13 @@ import {
   loadPdfMetadata,
   type PdfMetadata,
 } from "@/lib/pdf-extractor";
+import type {
+  PodcastLength,
+  PodcastScriptResponse,
+  PodcastTurn,
+} from "@/app/api/podcast/route";
 
-type Mode = "en-to-tr" | "tr-direct";
+type Mode = "podcast-2host" | "en-to-tr" | "tr-direct";
 type VoiceId =
   | "tr-TR-AhmetNeural"
   | "tr-TR-EmelNeural"
@@ -58,6 +65,16 @@ const TONE_OPTIONS = [
   { label: "Doğal · Dengeli", pitch: "+0Hz" },
   { label: "Canlı · Dinamik", pitch: "+2Hz" },
 ] as const;
+
+const PODCAST_LENGTH_OPTIONS: {
+  id: PodcastLength;
+  label: string;
+  desc: string;
+}[] = [
+  { id: "short", label: "Kısa Özet", desc: "~3–4 dk" },
+  { id: "standard", label: "Standart Bölüm", desc: "~7–9 dk" },
+  { id: "detailed", label: "Detaylı İnceleme", desc: "~14–18 dk" },
+];
 
 const VOICE_OPTIONS: {
   id: VoiceId;
@@ -110,7 +127,7 @@ const VOICE_OPTIONS: {
 ];
 
 const PREVIEW_SAMPLE_TEXT =
-  "Merhaba! Bugünkü bölümümüzde bu metni birlikte, keyifli bir sohbet havasında dinleyeceğiz.";
+  "Merhaba! Bugünkü bölümümüzde bu konuyu birlikte, keyifli bir sohbet havasında konuşacağız.";
 
 function slugifyText(input: string, maxLen = 42): string {
   return (
@@ -132,8 +149,12 @@ function slugifyText(input: string, maxLen = 42): string {
 
 function buildAudioBaseName(
   docMeta: UploadedDocMeta | null,
-  rawText: string
+  rawText: string,
+  episodeTitle?: string
 ): string {
+  if (episodeTitle && episodeTitle.trim()) {
+    return slugifyText(episodeTitle, 48);
+  }
   if (docMeta) {
     return slugifyText(docMeta.fileName, 48);
   }
@@ -141,9 +162,44 @@ function buildAudioBaseName(
   return slugifyText(firstWords, 36);
 }
 
+function splitIntoBalancedSections(text: string, partsCount: number): string[] {
+  if (partsCount <= 1 || text.length < 4000) return [text];
+  const paragraphs = text.split(/\n{2,}/).filter((p) => p.trim().length > 0);
+  if (paragraphs.length < partsCount) return [text];
+
+  const targetPerPart = Math.ceil(text.length / partsCount);
+  const sections: string[] = [];
+  let current = "";
+
+  for (const p of paragraphs) {
+    if (
+      current.length > 0 &&
+      current.length + p.length > targetPerPart &&
+      sections.length < partsCount - 1
+    ) {
+      sections.push(current.trim());
+      current = p;
+    } else {
+      current = current ? `${current}\n\n${p}` : p;
+    }
+  }
+  if (current.trim()) {
+    sections.push(current.trim());
+  }
+  return sections;
+}
+
 export default function TtsStudio() {
-  const [mode, setMode] = useState<Mode>("en-to-tr");
-  const [voice, setVoice] = useState<VoiceId>("tr-TR-AhmetNeural");
+  const [mode, setMode] = useState<Mode>("podcast-2host");
+  const [podcastLength, setPodcastLength] = useState<PodcastLength>("standard");
+
+  // Single-narrator voice + 2-host voices
+  const [singleVoice, setSingleVoice] = useState<VoiceId>("tr-TR-AhmetNeural");
+  const [femaleHostVoice, setFemaleHostVoice] =
+    useState<VoiceId>("tr-TR-EmelNeural");
+  const [maleHostVoice, setMaleHostVoice] =
+    useState<VoiceId>("tr-TR-AhmetNeural");
+
   const [speedIndex, setSpeedIndex] = useState<number>(1);
   const [toneIndex, setToneIndex] = useState<number>(0);
   const [podcastClean, setPodcastClean] = useState<boolean>(true);
@@ -181,8 +237,12 @@ export default function TtsStudio() {
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [audioSize, setAudioSize] = useState<number>(0);
   const [audioFileName, setAudioFileName] = useState<string>("sesli-metin.mp3");
+  const [episodeTitle, setEpisodeTitle] = useState<string>("");
   const [translatedOutput, setTranslatedOutput] = useState<string>("");
-  const [showTranslation, setShowTranslation] = useState<boolean>(false);
+  const [podcastTurnsOutput, setPodcastTurnsOutput] = useState<
+    Array<{ speakerName: string; speaker: "female" | "male"; text: string }>
+  >([]);
+  const [showTranscript, setShowTranscript] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
   const [isPartialAudio, setIsPartialAudio] = useState<boolean>(false);
 
@@ -194,10 +254,16 @@ export default function TtsStudio() {
     [sourceText, podcastClean]
   );
 
-  const estimatedDuration = useMemo(
-    () => estimateAudioMinutes(sourceText.length, selectedSpeed.multiplier),
-    [sourceText.length, selectedSpeed.multiplier]
-  );
+  const estimatedDuration = useMemo(() => {
+    if (mode === "podcast-2host") {
+      if (!sourceText.trim()) return "0 dk";
+      return (
+        PODCAST_LENGTH_OPTIONS.find((o) => o.id === podcastLength)?.desc ??
+        "~7–9 dk"
+      );
+    }
+    return estimateAudioMinutes(sourceText.length, selectedSpeed.multiplier);
+  }, [mode, podcastLength, sourceText, selectedSpeed.multiplier]);
 
   // Cleanup object URLs on unmount or replacement
   useEffect(() => {
@@ -430,12 +496,175 @@ export default function TtsStudio() {
     }
   };
 
+  const handleGeneratePodcast = async (controller: AbortController) => {
+    const cleanedSource = podcastClean
+      ? cleanForPodcastListening(sourceText)
+      : normalizeText(sourceText);
+
+    if (!cleanedSource) {
+      throw new Error("Lütfen podcast için geçerli bir metin veya dosya girin.");
+    }
+
+    const femaleOpt =
+      VOICE_OPTIONS.find((v) => v.id === femaleHostVoice) ?? VOICE_OPTIONS[0];
+    const maleOpt =
+      VOICE_OPTIONS.find((v) => v.id === maleHostVoice) ?? VOICE_OPTIONS[3];
+
+    const partsCount =
+      podcastLength === "detailed" && cleanedSource.length > 10_000 ? 2 : 1;
+    const sections = splitIntoBalancedSections(cleanedSource, partsCount);
+
+    const allTurns: PodcastTurn[] = [];
+    let generatedTitle = "";
+
+    for (let p = 0; p < sections.length; p++) {
+      if (controller.signal.aborted) break;
+
+      setProcessStatus(
+        sections.length > 1
+          ? `Podcast senaryosu yazılıyor (Bölüm ${p + 1}/${sections.length})...`
+          : `${femaleOpt.name} & ${maleOpt.name} için podcast senaryosu yazılıyor...`
+      );
+
+      const res = await fetch("/api/podcast", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: sections[p],
+          femaleName: femaleOpt.name,
+          maleName: maleOpt.name,
+          length: podcastLength,
+          partIndex: p,
+          totalParts: sections.length,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as {
+          error?: string;
+        };
+        throw new Error(errBody.error || "Podcast senaryosu oluşturulamadı.");
+      }
+
+      const data = (await res.json()) as PodcastScriptResponse;
+      if (!generatedTitle && data.episodeTitle) {
+        generatedTitle = data.episodeTitle;
+      }
+      allTurns.push(...data.turns);
+    }
+
+    if (allTurns.length === 0) {
+      throw new Error("Podcast diyalog satırı üretilemedi.");
+    }
+
+    setEpisodeTitle(generatedTitle);
+    const labeledTurns = allTurns.map((t) => ({
+      speaker: t.speaker,
+      speakerName: t.speaker === "female" ? femaleOpt.name : maleOpt.name,
+      text: t.text,
+    }));
+    setPodcastTurnsOutput(labeledTurns);
+    setTotalChunks(allTurns.length);
+    setCompletedChunks(0);
+
+    // Synthesize dialogue turns in exact order with gentle concurrency (3)
+    const orderedBuffers: Array<ArrayBuffer | null> = new Array(
+      allTurns.length
+    ).fill(null);
+    let nextIndex = 0;
+    let finishedCount = 0;
+    const concurrency = Math.min(3, allTurns.length);
+
+    const worker = async () => {
+      while (true) {
+        if (controller.signal.aborted) return;
+        const currentIdx = nextIndex++;
+        if (currentIdx >= allTurns.length) return;
+
+        const turn = allTurns[currentIdx];
+        const targetVoice =
+          turn.speaker === "female" ? femaleHostVoice : maleHostVoice;
+        const speakerLabel =
+          turn.speaker === "female" ? femaleOpt.name : maleOpt.name;
+
+        setProcessStatus(
+          `Diyalog seslendiriliyor (${speakerLabel}): ${finishedCount + 1} / ${allTurns.length}`
+        );
+
+        const ttsRes = await fetch("/api/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: turn.text,
+            voice: targetVoice,
+            rate: selectedSpeed.rate,
+            pitch: selectedTone.pitch,
+          }),
+          signal: controller.signal,
+        });
+
+        if (!ttsRes.ok) {
+          const errBody = (await ttsRes.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          throw new Error(
+            errBody.error ||
+              `Diyalog seslendirmesi başarısız oldu (Satır ${currentIdx + 1}).`
+          );
+        }
+
+        orderedBuffers[currentIdx] = await ttsRes.arrayBuffer();
+        finishedCount++;
+        setCompletedChunks(finishedCount);
+        setProcessStatus(
+          `Diyalog seslendiriliyor: ${finishedCount} / ${allTurns.length}`
+        );
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    } catch (err) {
+      // Attach any contiguous completed prefix so user can still listen to partial podcast
+      const contiguousPrefix: ArrayBuffer[] = [];
+      for (const buf of orderedBuffers) {
+        if (!buf) break;
+        contiguousPrefix.push(buf);
+      }
+      if (contiguousPrefix.length > 0) {
+        const mergedBlob = new Blob(contiguousPrefix, { type: "audio/mpeg" });
+        const url = URL.createObjectURL(mergedBlob);
+        setAudioUrl(url);
+        setAudioSize(mergedBlob.size);
+        setAudioFileName("kismi-podcast.mp3");
+        setIsPartialAudio(true);
+      }
+      throw err;
+    }
+
+    const completedBuffers = orderedBuffers.filter(
+      (b): b is ArrayBuffer => b !== null
+    );
+
+    if (completedBuffers.length > 0) {
+      const mergedBlob = new Blob(completedBuffers, { type: "audio/mpeg" });
+      const url = URL.createObjectURL(mergedBlob);
+      const baseName = buildAudioBaseName(docMeta, sourceText, generatedTitle);
+      setAudioUrl(url);
+      setAudioSize(mergedBlob.size);
+      setAudioFileName(
+        `${baseName}-podcast-${femaleOpt.shortSlug}-${maleOpt.shortSlug}.mp3`
+      );
+      setIsPartialAudio(completedBuffers.length < allTurns.length);
+    }
+  };
+
   const handleGenerate = async () => {
     stopPreviewAudio();
     setErrorMessage(null);
-    const chunks = splitIntoChunks(sourceText, 1400, podcastClean);
 
-    if (chunks.length === 0) {
+    if (!sourceText.trim()) {
       setErrorMessage(
         "Lütfen metin kutusuna bir metin girin veya dosya yükleyin."
       );
@@ -453,10 +682,40 @@ export default function TtsStudio() {
     setIsProcessing(true);
     setIsPartialAudio(false);
     setCompletedChunks(0);
-    setTotalChunks(chunks.length);
+    setTotalChunks(0);
+    setEpisodeTitle("");
     setTranslatedOutput("");
-    setShowTranslation(false);
+    setPodcastTurnsOutput([]);
+    setShowTranscript(false);
 
+    if (mode === "podcast-2host") {
+      try {
+        await handleGeneratePodcast(controller);
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === "AbortError")) {
+          setErrorMessage(
+            err instanceof Error
+              ? err.message
+              : "Podcast oluşturulurken beklenmeyen bir hata oluştu."
+          );
+        }
+      } finally {
+        setIsProcessing(false);
+        setProcessStatus("");
+        abortControllerRef.current = null;
+      }
+      return;
+    }
+
+    // Single-voice verbatim mode (en-to-tr or tr-direct)
+    const chunks = splitIntoChunks(sourceText, 1400, podcastClean);
+    if (chunks.length === 0) {
+      setIsProcessing(false);
+      setErrorMessage("Seslendirilecek geçerli metin bulunamadı.");
+      return;
+    }
+
+    setTotalChunks(chunks.length);
     const audioParts: ArrayBuffer[] = [];
     const translatedParts: string[] = [];
 
@@ -504,7 +763,7 @@ export default function TtsStudio() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             text: textForTts,
-            voice,
+            voice: singleVoice,
             rate: selectedSpeed.rate,
             pitch: selectedTone.pitch,
           }),
@@ -530,7 +789,7 @@ export default function TtsStudio() {
         const url = URL.createObjectURL(mergedBlob);
         const baseName = buildAudioBaseName(docMeta, sourceText);
         const voiceShort =
-          VOICE_OPTIONS.find((v) => v.id === voice)?.shortSlug ?? "ses";
+          VOICE_OPTIONS.find((v) => v.id === singleVoice)?.shortSlug ?? "ses";
         const rangeSuffix =
           docMeta?.kind === "pdf" &&
           docMeta.numPages &&
@@ -579,10 +838,16 @@ export default function TtsStudio() {
     abortControllerRef.current?.abort();
   };
 
-  const handleCopyTranslation = async () => {
-    if (!translatedOutput) return;
+  const handleCopyTranscript = async () => {
+    const textToCopy =
+      podcastTurnsOutput.length > 0
+        ? podcastTurnsOutput
+            .map((t) => `${t.speakerName}: ${t.text}`)
+            .join("\n\n")
+        : translatedOutput;
+    if (!textToCopy) return;
     try {
-      await navigator.clipboard.writeText(translatedOutput);
+      await navigator.clipboard.writeText(textToCopy);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
@@ -600,50 +865,88 @@ export default function TtsStudio() {
         <header className="mb-6 text-center sm:mb-8">
           <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-3 py-1 text-xs font-medium text-indigo-300">
             <Headphones className="h-3.5 w-3.5" />
-            Ücretsiz · 96 kbps Podcast Ses Kalitesi
+            2 Kişilik Podcast &amp; Sesli Okuyucu · 96 kbps HD
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-white sm:text-4xl">
-            Sesli Okuyucu
+            Sesli Okuyucu &amp; Podcast
           </h1>
           <p className="mt-2 text-sm text-slate-400 sm:text-base">
-            İster doğrudan metin yapıştırın, ister PDF / TXT dosyası yükleyin;
-            doğal podcast sesleriyle Türkçeye çevirip MP3 olarak indirin.
+            PDF veya metinleri ister 2 sunuculu doğal Türkçe podcaste dönüştürün,
+            ister birebir çevirip MP3 olarak telefonunuza indirin.
           </p>
         </header>
 
         {/* Main Card */}
         <main className="space-y-5">
           {/* Mode Selector */}
-          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:p-5">
-            <label className="mb-3 block text-xs font-semibold uppercase tracking-wider text-slate-400">
+          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:p-5 space-y-3.5">
+            <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400">
               1. İşlem Modu
             </label>
+
+            {/* Featured 2-Host Podcast Card */}
+            <button
+              type="button"
+              disabled={isProcessing}
+              onClick={() => setMode("podcast-2host")}
+              className={`flex w-full items-center gap-3.5 rounded-xl border p-3.5 text-left transition ${
+                mode === "podcast-2host"
+                  ? "border-indigo-500 bg-indigo-500/15 text-white shadow-sm shadow-indigo-500/10"
+                  : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
+              }`}
+            >
+              <div
+                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl ${
+                  mode === "podcast-2host"
+                    ? "bg-indigo-500 text-white"
+                    : "bg-slate-800 text-slate-400"
+                }`}
+              >
+                <Mic2 className="h-5 w-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-semibold">
+                    2 Kişilik Podcast (Konuyu Sohbetle Anlat)
+                  </span>
+                  <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                    NotebookLM Tarzı
+                  </span>
+                </div>
+                <div className="mt-0.5 text-xs text-slate-400">
+                  İngilizce veya Türkçe içeriği kadın &amp; erkek iki sunucunun
+                  doğal sohbetiyle dinleyin
+                </div>
+              </div>
+            </button>
+
+            {/* Verbatim Modes */}
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <button
                 type="button"
                 disabled={isProcessing}
                 onClick={() => setMode("en-to-tr")}
-                className={`flex items-center gap-3 rounded-xl border p-3.5 text-left transition ${
+                className={`flex items-center gap-3 rounded-xl border p-3 text-left transition ${
                   mode === "en-to-tr"
                     ? "border-indigo-500 bg-indigo-500/15 text-white shadow-sm shadow-indigo-500/10"
                     : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
                 }`}
               >
                 <div
-                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg ${
+                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
                     mode === "en-to-tr"
                       ? "bg-indigo-500 text-white"
                       : "bg-slate-800 text-slate-400"
                   }`}
                 >
-                  <Languages className="h-5 w-5" />
+                  <Languages className="h-4 w-4" />
                 </div>
                 <div>
                   <div className="text-sm font-semibold">
-                    İngilizce → Türkçe
+                    İngilizce → Türkçe (Birebir)
                   </div>
                   <div className="text-xs text-slate-400">
-                    Metni / PDF&apos;yi çevir ve seslendir
+                    Metni cümle cümle çevirip oku
                   </div>
                 </div>
               </button>
@@ -652,29 +955,60 @@ export default function TtsStudio() {
                 type="button"
                 disabled={isProcessing}
                 onClick={() => setMode("tr-direct")}
-                className={`flex items-center gap-3 rounded-xl border p-3.5 text-left transition ${
+                className={`flex items-center gap-3 rounded-xl border p-3 text-left transition ${
                   mode === "tr-direct"
                     ? "border-indigo-500 bg-indigo-500/15 text-white shadow-sm shadow-indigo-500/10"
                     : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
                 }`}
               >
                 <div
-                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg ${
+                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
                     mode === "tr-direct"
                       ? "bg-indigo-500 text-white"
                       : "bg-slate-800 text-slate-400"
                   }`}
                 >
-                  <Volume2 className="h-5 w-5" />
+                  <Volume2 className="h-4 w-4" />
                 </div>
                 <div>
-                  <div className="text-sm font-semibold">Direkt Türkçe</div>
+                  <div className="text-sm font-semibold">
+                    Direkt Türkçe (Birebir)
+                  </div>
                   <div className="text-xs text-slate-400">
-                    Çevirmeden Türkçe seslendir
+                    Türkçe metni değiştirmeden oku
                   </div>
                 </div>
               </button>
             </div>
+
+            {/* Podcast Length Picker (only shown in 2-host podcast mode) */}
+            {mode === "podcast-2host" && (
+              <div className="border-t border-slate-800/80 pt-3">
+                <span className="mb-2 block text-xs text-slate-400">
+                  Podcast Bölüm Uzunluğu
+                </span>
+                <div className="grid grid-cols-3 gap-2">
+                  {PODCAST_LENGTH_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() => setPodcastLength(opt.id)}
+                      className={`rounded-xl border px-2.5 py-2 text-center transition ${
+                        podcastLength === opt.id
+                          ? "border-indigo-500 bg-indigo-500/20 text-white"
+                          : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                      }`}
+                    >
+                      <div className="text-xs font-semibold">{opt.label}</div>
+                      <div className="text-[11px] text-slate-400">
+                        {opt.desc}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </section>
 
           {/* Unified Input Section: Both Direct Text AND PDF/TXT File Upload */}
@@ -851,9 +1185,11 @@ export default function TtsStudio() {
                 >
                   {docMeta
                     ? "Dosyadan Çıkarılan Metin (düzenleyebilirsiniz)"
-                    : mode === "en-to-tr"
-                      ? "İngilizce Metin"
-                      : "Türkçe Metin"}
+                    : mode === "podcast-2host"
+                      ? "Kaynak Metin (İngilizce veya Türkçe olabilir)"
+                      : mode === "en-to-tr"
+                        ? "İngilizce Metin"
+                        : "Türkçe Metin"}
                 </label>
                 <div className="flex items-center gap-2">
                   <button
@@ -891,28 +1227,33 @@ export default function TtsStudio() {
                 value={sourceText}
                 onChange={(e) => setSourceText(e.target.value)}
                 placeholder={
-                  mode === "en-to-tr"
-                    ? "İngilizce metni veya uzun makaleyi doğrudan buraya yazın / yapıştırın (veya yukarıdan PDF / TXT yükleyin)..."
-                    : "Türkçe metni veya uzun makaleyi doğrudan buraya yazın / yapıştırın (veya yukarıdan PDF / TXT yükleyin)..."
+                  mode === "podcast-2host"
+                    ? "Podcast konusu olacak İngilizce veya Türkçe makaleyi / notları buraya yapıştırın (veya yukarıdan PDF yükleyin)..."
+                    : mode === "en-to-tr"
+                      ? "İngilizce metni doğrudan buraya yazın / yapıştırın (veya yukarıdan PDF / TXT yükleyin)..."
+                      : "Türkçe metni doğrudan buraya yazın / yapıştırın (veya yukarıdan PDF / TXT yükleyin)..."
                 }
                 className="w-full rounded-xl border border-slate-800 bg-slate-950/90 p-3.5 text-sm leading-relaxed text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
               />
 
               <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                 <span>
-                  {sourceText.length.toLocaleString("tr-TR")} karakter ·{" "}
-                  {chunksPreview.length} parça
+                  {sourceText.length.toLocaleString("tr-TR")} karakter
+                  {mode !== "podcast-2host" &&
+                    ` · ${chunksPreview.length} parça`}
                 </span>
-                <span>Tahmini ses süresi: {estimatedDuration}</span>
+                <span>Tahmini süre: {estimatedDuration}</span>
               </div>
             </div>
           </section>
 
           {/* Voice, Tone & Speed Settings */}
           <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:p-5 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-1">
               <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400">
-                3. Ses, Tonlama ve Hız
+                {mode === "podcast-2host"
+                  ? "3. Podcast Sunucuları (Kadın + Erkek Seçin)"
+                  : "3. Ses, Tonlama ve Hız"}
               </label>
               <span className="text-[11px] text-slate-400">
                 ▶ ikonuna dokunarak sesi deneyin
@@ -924,33 +1265,51 @@ export default function TtsStudio() {
               {(["female", "male"] as const).map((genderGroup) => (
                 <div key={genderGroup} className="space-y-2">
                   <span className="block text-xs font-medium text-slate-400">
-                    {genderGroup === "female"
-                      ? "Kadın Sesleri"
-                      : "Erkek Sesleri"}
+                    {mode === "podcast-2host"
+                      ? genderGroup === "female"
+                        ? "1. Sunucu · Kadın Sesi"
+                        : "2. Sunucu · Erkek Sesi"
+                      : genderGroup === "female"
+                        ? "Kadın Sesleri"
+                        : "Erkek Sesleri"}
                   </span>
                   <div className="space-y-2">
                     {VOICE_OPTIONS.filter(
                       (opt) => opt.gender === genderGroup
                     ).map((opt) => {
-                      const isSelected = voice === opt.id;
+                      const isSelected =
+                        mode === "podcast-2host"
+                          ? genderGroup === "female"
+                            ? femaleHostVoice === opt.id
+                            : maleHostVoice === opt.id
+                          : singleVoice === opt.id;
+
                       const isLoadingPrev = loadingPreviewVoice === opt.id;
                       const isPlayingPrev = previewingVoice === opt.id;
+
+                      const selectThisVoice = () => {
+                        if (isProcessing) return;
+                        if (mode === "podcast-2host") {
+                          if (genderGroup === "female") {
+                            setFemaleHostVoice(opt.id);
+                          } else {
+                            setMaleHostVoice(opt.id);
+                          }
+                        } else {
+                          setSingleVoice(opt.id);
+                        }
+                      };
 
                       return (
                         <div
                           key={opt.id}
                           role="button"
                           tabIndex={0}
-                          onClick={() => {
-                            if (!isProcessing) setVoice(opt.id);
-                          }}
+                          onClick={selectThisVoice}
                           onKeyDown={(e) => {
-                            if (
-                              !isProcessing &&
-                              (e.key === "Enter" || e.key === " ")
-                            ) {
+                            if (e.key === "Enter" || e.key === " ") {
                               e.preventDefault();
-                              setVoice(opt.id);
+                              selectThisVoice();
                             }
                           }}
                           className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-2.5 py-2.5 sm:px-3.5 transition ${
@@ -1072,9 +1431,11 @@ export default function TtsStudio() {
                 className="flex w-full items-center justify-center gap-2 rounded-2xl bg-indigo-600 px-6 py-4 text-base font-semibold text-white shadow-lg shadow-indigo-600/20 transition hover:bg-indigo-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 disabled:shadow-none"
               >
                 <Sparkles className="h-5 w-5" />
-                {mode === "en-to-tr"
-                  ? "Türkçeye Çevir ve MP3 Oluştur"
-                  : "Türkçe MP3 Oluştur"}
+                {mode === "podcast-2host"
+                  ? "2 Kişilik Podcast MP3 Oluştur"
+                  : mode === "en-to-tr"
+                    ? "Türkçeye Çevir ve MP3 Oluştur"
+                    : "Türkçe MP3 Oluştur"}
               </button>
             ) : (
               <div className="rounded-2xl border border-indigo-500/30 bg-slate-900 p-4">
@@ -1083,14 +1444,22 @@ export default function TtsStudio() {
                     <Loader2 className="h-4 w-4 animate-spin" />
                     {processStatus || "Hazırlanıyor..."}
                   </span>
-                  <span className="font-mono text-xs text-slate-400">
-                    %{progressPercent} ({completedChunks}/{totalChunks})
-                  </span>
+                  {totalChunks > 0 && (
+                    <span className="font-mono text-xs text-slate-400">
+                      %{progressPercent} ({completedChunks}/{totalChunks})
+                    </span>
+                  )}
                 </div>
                 <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
                   <div
-                    className="h-full rounded-full bg-indigo-500 transition-all duration-300"
-                    style={{ width: `${Math.max(4, progressPercent)}%` }}
+                    className={`h-full rounded-full bg-indigo-500 transition-all duration-300 ${
+                      totalChunks === 0 ? "w-1/4 animate-pulse" : ""
+                    }`}
+                    style={
+                      totalChunks > 0
+                        ? { width: `${Math.max(5, progressPercent)}%` }
+                        : undefined
+                    }
                   />
                 </div>
                 <div className="mt-3 flex justify-end">
@@ -1115,7 +1484,9 @@ export default function TtsStudio() {
                   <h2 className="text-base font-semibold text-emerald-300">
                     {isPartialAudio
                       ? "Kısmi MP3 Hazır"
-                      : "MP3 Dosyanız Hazır (96 kbps HD)"}
+                      : episodeTitle
+                        ? `Podcast Hazır: ${episodeTitle}`
+                        : "MP3 Dosyanız Hazır (96 kbps HD)"}
                   </h2>
                   <p className="text-xs text-slate-400">
                     {audioFileName} · {formatBytes(audioSize)}
@@ -1138,21 +1509,25 @@ export default function TtsStudio() {
                 preload="metadata"
               />
 
-              {translatedOutput && (
+              {(podcastTurnsOutput.length > 0 || translatedOutput) && (
                 <div className="mt-4 border-t border-slate-800/80 pt-3">
                   <div className="flex items-center justify-between">
                     <button
                       type="button"
-                      onClick={() => setShowTranslation((v) => !v)}
+                      onClick={() => setShowTranscript((v) => !v)}
                       className="text-xs font-medium text-indigo-300 hover:text-indigo-200"
                     >
-                      {showTranslation
-                        ? "Çevrilen Türkçe metni gizle"
-                        : "Çevrilen Türkçe metni göster"}
+                      {showTranscript
+                        ? podcastTurnsOutput.length > 0
+                          ? "Podcast diyalog metnini gizle"
+                          : "Çevrilen Türkçe metni gizle"
+                        : podcastTurnsOutput.length > 0
+                          ? "Podcast diyalog metnini göster"
+                          : "Çevrilen Türkçe metni göster"}
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleCopyTranslation()}
+                      onClick={() => void handleCopyTranscript()}
                       className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-white"
                     >
                       {copied ? (
@@ -1168,11 +1543,30 @@ export default function TtsStudio() {
                       )}
                     </button>
                   </div>
-                  {showTranslation && (
-                    <div className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap rounded-xl border border-slate-800 bg-slate-950/80 p-3 text-xs leading-relaxed text-slate-300">
-                      {translatedOutput}
-                    </div>
-                  )}
+
+                  {showTranscript &&
+                    (podcastTurnsOutput.length > 0 ? (
+                      <div className="mt-2 max-h-72 space-y-2.5 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/80 p-3 text-xs leading-relaxed">
+                        {podcastTurnsOutput.map((turn, idx) => (
+                          <div key={idx} className="space-y-0.5">
+                            <span
+                              className={`font-semibold ${
+                                turn.speaker === "female"
+                                  ? "text-indigo-300"
+                                  : "text-emerald-300"
+                              }`}
+                            >
+                              {turn.speakerName}:
+                            </span>{" "}
+                            <span className="text-slate-200">{turn.text}</span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap rounded-xl border border-slate-800 bg-slate-950/80 p-3 text-xs leading-relaxed text-slate-300">
+                        {translatedOutput}
+                      </div>
+                    ))}
                 </div>
               )}
             </section>
