@@ -8,20 +8,22 @@ import {
   Copy,
   Download,
   FileText,
+  Globe,
   Headphones,
   Languages,
   Loader2,
   Mic2,
+  Moon,
   Play,
   Sparkles,
   Square,
+  Sun,
   Trash2,
   Upload,
   Volume2,
 } from "lucide-react";
 import {
   cleanForPodcastListening,
-  estimateAudioMinutes,
   formatBytes,
   normalizeText,
   splitIntoChunks,
@@ -31,6 +33,17 @@ import {
   loadPdfMetadata,
   type PdfMetadata,
 } from "@/lib/pdf-extractor";
+import {
+  AUDIO_LANGUAGES,
+  AUDIO_LANG_LIST,
+  UI_COPY,
+  getVoiceDisplayName,
+  resolveActualVoiceId,
+  type AudioLang,
+  type ThemeMode,
+  type UiLang,
+  type VoiceSlotId,
+} from "@/lib/i18n";
 import type {
   PodcastErrorCode,
   PodcastLength,
@@ -39,26 +52,20 @@ import type {
 } from "@/app/api/podcast/route";
 import type { TtsErrorCode } from "@/app/api/tts/route";
 
-type Mode = "podcast-2host" | "en-to-tr" | "tr-direct";
+type Mode = "podcast-2host" | "translate-read" | "direct-read";
 
-type VoiceId =
-  | "Aoede"
-  | "Kore"
-  | "Leda"
-  | "Charon"
-  | "Puck"
-  | "Orus"
-  | "tr-TR-EmelNeural"
-  | "tr-TR-AhmetNeural";
-
-interface VoiceOption {
-  id: VoiceId;
+interface VoiceSlotConfig {
+  slot: VoiceSlotId;
   engine: "gemini" | "edge";
   gender: "female" | "male";
-  shortSlug: string;
-  name: string;
-  desc: string;
-  badge: string;
+  descKey:
+    | "voiceDescAoede"
+    | "voiceDescKore"
+    | "voiceDescLeda"
+    | "voiceDescCharon"
+    | "voiceDescPuck"
+    | "voiceDescOrus"
+    | "voiceDescUnlimited";
 }
 
 interface UploadedDocMeta {
@@ -77,102 +84,61 @@ const SPEED_OPTIONS = [
 ] as const;
 
 const TONE_OPTIONS = [
-  { label: "Podcast · Sıcak", pitch: "-3Hz", toneKey: "warm" },
-  { label: "Doğal · Dengeli", pitch: "+0Hz", toneKey: "natural" },
-  { label: "Canlı · Dinamik", pitch: "+2Hz", toneKey: "lively" },
+  { key: "toneWarm", pitch: "-3Hz", toneKey: "warm" },
+  { key: "toneNatural", pitch: "+0Hz", toneKey: "natural" },
+  { key: "toneLively", pitch: "+2Hz", toneKey: "lively" },
 ] as const;
 
-const PODCAST_LENGTH_OPTIONS: {
+const PODCAST_LENGTH_IDS: {
   id: PodcastLength;
-  label: string;
-  desc: string;
+  labelKey: "lengthShort" | "lengthStandard" | "lengthDetailed";
+  descTr: string;
+  descEn: string;
 }[] = [
-  { id: "short", label: "Kısa Özet", desc: "~3–4 dk" },
-  { id: "standard", label: "Standart Bölüm", desc: "~7–9 dk" },
-  { id: "detailed", label: "Detaylı İnceleme", desc: "~14–18 dk" },
-];
-
-const VOICE_OPTIONS: VoiceOption[] = [
-  // Female Voices (Left Column)
+  { id: "short", labelKey: "lengthShort", descTr: "~3–4 dk", descEn: "~3–4 min" },
   {
-    id: "Aoede",
-    engine: "gemini",
-    gender: "female",
-    shortSlug: "zeynep",
-    name: "Zeynep",
-    desc: "Doğal & Akıcı İnsan Sesi",
-    badge: "AI İnsan",
+    id: "standard",
+    labelKey: "lengthStandard",
+    descTr: "~7–9 dk",
+    descEn: "~7–9 min",
   },
   {
-    id: "Kore",
-    engine: "gemini",
-    gender: "female",
-    shortSlug: "selin",
-    name: "Selin",
-    desc: "Net & Tok Anlatıcı",
-    badge: "AI İnsan",
-  },
-  {
-    id: "Leda",
-    engine: "gemini",
-    gender: "female",
-    shortSlug: "elif",
-    name: "Elif",
-    desc: "Genç & Samimi Sohbet",
-    badge: "AI İnsan",
-  },
-  {
-    id: "tr-TR-EmelNeural",
-    engine: "edge",
-    gender: "female",
-    shortSlug: "emel",
-    name: "Emel",
-    desc: "Sınırsız Standart Ses",
-    badge: "Sınırsız",
-  },
-  // Male Voices (Right Column)
-  {
-    id: "Charon",
-    engine: "gemini",
-    gender: "male",
-    shortSlug: "mert",
-    name: "Mert",
-    desc: "Belgesel & Podcast Sesi",
-    badge: "AI İnsan",
-  },
-  {
-    id: "Puck",
-    engine: "gemini",
-    gender: "male",
-    shortSlug: "can",
-    name: "Can",
-    desc: "Enerjik & Samimi Sohbet",
-    badge: "AI İnsan",
-  },
-  {
-    id: "Orus",
-    engine: "gemini",
-    gender: "male",
-    shortSlug: "kerem",
-    name: "Kerem",
-    desc: "Olgun & Tok Anlatıcı",
-    badge: "AI İnsan",
-  },
-  {
-    id: "tr-TR-AhmetNeural",
-    engine: "edge",
-    gender: "male",
-    shortSlug: "ahmet",
-    name: "Ahmet",
-    desc: "Sınırsız Standart Ses",
-    badge: "Sınırsız",
+    id: "detailed",
+    labelKey: "lengthDetailed",
+    descTr: "~14–18 dk",
+    descEn: "~14–18 min",
   },
 ];
 
-const PREVIEW_SAMPLE_TEXT =
-  "Merhaba! Bugün bu konuyu gerçek bir podcast sohbeti tadında, doğal bir sesle birlikte inceleyeceğiz.";
+const VOICE_SLOTS: VoiceSlotConfig[] = [
+  // Female Column (Left)
+  { slot: "Aoede", engine: "gemini", gender: "female", descKey: "voiceDescAoede" },
+  { slot: "Kore", engine: "gemini", gender: "female", descKey: "voiceDescKore" },
+  { slot: "Leda", engine: "gemini", gender: "female", descKey: "voiceDescLeda" },
+  {
+    slot: "EDGE_FEMALE",
+    engine: "edge",
+    gender: "female",
+    descKey: "voiceDescUnlimited",
+  },
+  // Male Column (Right)
+  { slot: "Charon", engine: "gemini", gender: "male", descKey: "voiceDescCharon" },
+  { slot: "Puck", engine: "gemini", gender: "male", descKey: "voiceDescPuck" },
+  { slot: "Orus", engine: "gemini", gender: "male", descKey: "voiceDescOrus" },
+  {
+    slot: "EDGE_MALE",
+    engine: "edge",
+    gender: "male",
+    descKey: "voiceDescUnlimited",
+  },
+];
+
 const PODCAST_COOLDOWN_STORAGE_KEY = "tts_podcast_blocked_until";
 const AI_VOICE_COOLDOWN_STORAGE_KEY = "tts_ai_voice_blocked_until";
+const THEME_STORAGE_KEY = "tts_theme_mode";
+const UI_LANG_STORAGE_KEY = "tts_ui_lang";
+const AUDIO_LANG_STORAGE_KEY = "tts_audio_lang";
+
 const PDF_PAGES_PER_CHAPTER = 20;
 const MAX_MANUAL_PDF_PAGES = 25;
 const MAX_CHARS_PER_PART = 25_000;
@@ -188,10 +154,18 @@ function slugifyText(input: string, maxLen = 42): string {
       .replace(/ı/g, "i")
       .replace(/ö/g, "o")
       .replace(/ç/g, "c")
+      .replace(/ä/g, "ae")
+      .replace(/ß/g, "ss")
+      .replace(/[éèêë]/g, "e")
+      .replace(/[áàâ]/g, "a")
+      .replace(/[íìî]/g, "i")
+      .replace(/[óòô]/g, "o")
+      .replace(/[úùû]/g, "u")
+      .replace(/ñ/g, "n")
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, maxLen)
-      .replace(/-+$/g, "") || "sesli-metin"
+      .replace(/-+$/g, "") || "audio"
   );
 }
 
@@ -208,6 +182,30 @@ function buildAudioBaseName(
   }
   const firstWords = rawText.trim().split(/\s+/).slice(0, 5).join(" ");
   return slugifyText(firstWords, 36);
+}
+
+function formatLocalizedDuration(
+  charCount: number,
+  speedMultiplier: number,
+  uiLang: UiLang
+): string {
+  if (charCount <= 0) return uiLang === "tr" ? "0 dk" : "0 min";
+  const charsPerMinute = 850 * speedMultiplier;
+  const minutes = charCount / charsPerMinute;
+  if (minutes < 1) {
+    const secs = Math.max(5, Math.round(minutes * 60));
+    return uiLang === "tr" ? `~${secs} sn` : `~${secs}s`;
+  }
+  if (minutes < 60) {
+    const mins = Math.round(minutes);
+    return uiLang === "tr" ? `~${mins} dk` : `~${mins} min`;
+  }
+  const hrs = Math.floor(minutes / 60);
+  const mins = Math.round(minutes % 60);
+  if (uiLang === "tr") {
+    return mins > 0 ? `~${hrs} sa ${mins} dk` : `~${hrs} sa`;
+  }
+  return mins > 0 ? `~${hrs}h ${mins}m` : `~${hrs}h`;
 }
 
 function splitIntoBalancedSections(text: string, partsCount: number): string[] {
@@ -246,31 +244,33 @@ function chunkArray<T>(items: T[], size: number): T[][] {
 }
 
 export default function TtsStudio() {
+  const [theme, setTheme] = useState<ThemeMode>("dark");
+  const [uiLang, setUiLang] = useState<UiLang>("tr");
+  const [audioLang, setAudioLang] = useState<AudioLang>("tr");
+
   const [mode, setMode] = useState<Mode>("podcast-2host");
   const [podcastLength, setPodcastLength] = useState<PodcastLength>("standard");
-  const [podcastDisabledReason, setPodcastDisabledReason] = useState<
-    string | null
+  const [podcastDisabledCode, setPodcastDisabledCode] = useState<
+    "QUOTA" | "NO_KEY" | "INVALID_KEY" | null
   >(null);
   const [canRetryPodcastCheck, setCanRetryPodcastCheck] =
     useState<boolean>(false);
 
-  const [aiVoicesDisabledReason, setAiVoicesDisabledReason] = useState<
-    string | null
-  >(null);
+  const [aiVoicesDisabled, setAiVoicesDisabled] = useState<boolean>(false);
 
-  // Default to human Gemini voices (Zeynep = Aoede, Mert = Charon)
-  const [singleVoice, setSingleVoice] = useState<VoiceId>("Charon");
-  const [femaleHostVoice, setFemaleHostVoice] = useState<VoiceId>("Aoede");
-  const [maleHostVoice, setMaleHostVoice] = useState<VoiceId>("Charon");
+  // Voice slots (automatically adapt display names & fallback voices per audioLang)
+  const [singleVoiceSlot, setSingleVoiceSlot] = useState<VoiceSlotId>("Charon");
+  const [femaleHostSlot, setFemaleHostSlot] = useState<VoiceSlotId>("Aoede");
+  const [maleHostSlot, setMaleHostSlot] = useState<VoiceSlotId>("Charon");
 
   const [speedIndex, setSpeedIndex] = useState<number>(1);
   const [toneIndex, setToneIndex] = useState<number>(0);
   const [podcastClean, setPodcastClean] = useState<boolean>(true);
 
   // Voice sample preview state
-  const [previewingVoice, setPreviewingVoice] = useState<VoiceId | null>(null);
-  const [loadingPreviewVoice, setLoadingPreviewVoice] =
-    useState<VoiceId | null>(null);
+  const [previewingSlot, setPreviewingSlot] = useState<VoiceSlotId | null>(null);
+  const [loadingPreviewSlot, setLoadingPreviewSlot] =
+    useState<VoiceSlotId | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const previewUrlRef = useRef<string | null>(null);
 
@@ -301,7 +301,7 @@ export default function TtsStudio() {
   // Output state
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [audioSize, setAudioSize] = useState<number>(0);
-  const [audioFileName, setAudioFileName] = useState<string>("sesli-metin.mp3");
+  const [audioFileName, setAudioFileName] = useState<string>("audio.mp3");
   const [episodeTitle, setEpisodeTitle] = useState<string>("");
   const [translatedOutput, setTranslatedOutput] = useState<string>("");
   const [podcastTurnsOutput, setPodcastTurnsOutput] = useState<
@@ -311,11 +311,18 @@ export default function TtsStudio() {
   const [copied, setCopied] = useState<boolean>(false);
   const [isPartialAudio, setIsPartialAudio] = useState<boolean>(false);
 
+  const t = UI_COPY[uiLang];
+  const currentAudioLangCfg = AUDIO_LANGUAGES[audioLang] ?? AUDIO_LANGUAGES.tr;
+  const targetLangDisplayName =
+    uiLang === "tr"
+      ? currentAudioLangCfg.labelTr
+      : currentAudioLangCfg.labelEn;
+
   const selectedSpeed = SPEED_OPTIONS[speedIndex];
   const selectedTone = TONE_OPTIONS[toneIndex];
 
   const singleVoiceMeta =
-    VOICE_OPTIONS.find((v) => v.id === singleVoice) ?? VOICE_OPTIONS[4];
+    VOICE_SLOTS.find((v) => v.slot === singleVoiceSlot) ?? VOICE_SLOTS[4];
   const chunkSizeForSingleMode =
     singleVoiceMeta.engine === "gemini" ? 2400 : 1400;
 
@@ -362,14 +369,25 @@ export default function TtsStudio() {
 
   const estimatedDuration = useMemo(() => {
     if (mode === "podcast-2host") {
-      if (!sourceText.trim()) return "0 dk";
-      return (
-        PODCAST_LENGTH_OPTIONS.find((o) => o.id === podcastLength)?.desc ??
-        "~7–9 dk"
-      );
+      if (!sourceText.trim()) return uiLang === "tr" ? "0 dk" : "0 min";
+      const found = PODCAST_LENGTH_IDS.find((o) => o.id === podcastLength);
+      if (!found) return uiLang === "tr" ? "~7–9 dk" : "~7–9 min";
+      return uiLang === "tr" ? found.descTr : found.descEn;
     }
-    return estimateAudioMinutes(sourceText.length, selectedSpeed.multiplier);
-  }, [mode, podcastLength, sourceText, selectedSpeed.multiplier]);
+    return formatLocalizedDuration(
+      sourceText.length,
+      selectedSpeed.multiplier,
+      uiLang
+    );
+  }, [mode, podcastLength, sourceText, selectedSpeed.multiplier, uiLang]);
+
+  // Sync <html> class ("dark") and lang attribute with external DOM
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.classList.toggle("dark", theme === "dark");
+      document.documentElement.lang = uiLang;
+    }
+  }, [theme, uiLang]);
 
   // Cleanup object URLs on unmount or replacement
   useEffect(() => {
@@ -389,14 +407,44 @@ export default function TtsStudio() {
     };
   }, []);
 
+  const handleToggleTheme = () => {
+    const next: ThemeMode = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSelectUiLang = (next: UiLang) => {
+    setUiLang(next);
+    try {
+      window.localStorage.setItem(UI_LANG_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSelectAudioLang = (next: AudioLang) => {
+    if (isProcessing) return;
+    stopPreviewAudio();
+    setAudioLang(next);
+    try {
+      window.localStorage.setItem(AUDIO_LANG_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
+
   const applyPodcastDisabled = (
-    reason: string,
+    code: "QUOTA" | "NO_KEY" | "INVALID_KEY",
     blockedUntil?: number,
     allowManualRetry = true
   ) => {
-    setPodcastDisabledReason(reason);
+    setPodcastDisabledCode(code);
     setCanRetryPodcastCheck(allowManualRetry);
-    setMode((prev) => (prev === "podcast-2host" ? "en-to-tr" : prev));
+    setMode((prev) => (prev === "podcast-2host" ? "translate-read" : prev));
 
     if (blockedUntil && typeof window !== "undefined") {
       try {
@@ -405,20 +453,19 @@ export default function TtsStudio() {
           String(blockedUntil)
         );
       } catch {
-        // ignore storage errors
+        // ignore
       }
     }
   };
 
-  const applyAiVoicesDisabled = (reason: string, blockedUntil?: number) => {
-    setAiVoicesDisabledReason(reason);
-    // Switch any active Gemini voice selection to unlimited native Turkish voices
-    setFemaleHostVoice("tr-TR-EmelNeural");
-    setMaleHostVoice("tr-TR-AhmetNeural");
-    setSingleVoice((prev) => {
-      const opt = VOICE_OPTIONS.find((v) => v.id === prev);
+  const applyAiVoicesDisabled = (blockedUntil?: number) => {
+    setAiVoicesDisabled(true);
+    setFemaleHostSlot("EDGE_FEMALE");
+    setMaleHostSlot("EDGE_MALE");
+    setSingleVoiceSlot((prev) => {
+      const opt = VOICE_SLOTS.find((v) => v.slot === prev);
       if (!opt || opt.engine === "edge") return prev;
-      return opt.gender === "female" ? "tr-TR-EmelNeural" : "tr-TR-AhmetNeural";
+      return opt.gender === "female" ? "EDGE_FEMALE" : "EDGE_MALE";
     });
 
     if (blockedUntil && typeof window !== "undefined") {
@@ -428,7 +475,7 @@ export default function TtsStudio() {
           String(blockedUntil)
         );
       } catch {
-        // ignore storage errors
+        // ignore
       }
     }
   };
@@ -460,26 +507,22 @@ export default function TtsStudio() {
 
       if (podData.available === false) {
         if (podData.code === "NO_API_KEY") {
-          applyPodcastDisabled("API Anahtarı Eklenmedi", undefined, false);
+          applyPodcastDisabled("NO_KEY", undefined, false);
         } else if (podData.code === "QUOTA_EXCEEDED") {
-          applyPodcastDisabled(
-            "Ücretsiz Limit Doldu",
-            podData.blockedUntil,
-            true
-          );
+          applyPodcastDisabled("QUOTA", podData.blockedUntil, true);
         }
       } else {
-        setPodcastDisabledReason(null);
+        setPodcastDisabledCode(null);
         setCanRetryPodcastCheck(false);
       }
 
       if (ttsData.geminiVoicesAvailable === false) {
-        applyAiVoicesDisabled("AI Ses Kotası Doldu", ttsData.blockedUntil);
+        applyAiVoicesDisabled(ttsData.blockedUntil);
       } else {
-        setAiVoicesDisabledReason(null);
-        setFemaleHostVoice("Aoede");
-        setMaleHostVoice("Charon");
-        setSingleVoice("Charon");
+        setAiVoicesDisabled(false);
+        setFemaleHostSlot("Aoede");
+        setMaleHostSlot("Charon");
+        setSingleVoiceSlot("Charon");
       }
     } catch {
       // ignore transient network errors
@@ -489,7 +532,41 @@ export default function TtsStudio() {
   useEffect(() => {
     let cancelled = false;
 
-    const verifyOnMount = async () => {
+    const initPreferencesAndQuotas = async () => {
+      // Yield to async microtask before hydrating saved preferences & checking server quotas
+      await Promise.resolve();
+      if (cancelled) return;
+
+      try {
+        const savedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
+        if (savedTheme === "light" || savedTheme === "dark") {
+          setTheme(savedTheme);
+        } else if (
+          window.matchMedia &&
+          window.matchMedia("(prefers-color-scheme: light)").matches
+        ) {
+          setTheme("light");
+        }
+
+        const savedUi = window.localStorage.getItem(UI_LANG_STORAGE_KEY);
+        if (savedUi === "tr" || savedUi === "en") {
+          setUiLang(savedUi);
+        }
+
+        const savedAudio = window.localStorage.getItem(AUDIO_LANG_STORAGE_KEY);
+        if (
+          savedAudio === "tr" ||
+          savedAudio === "en" ||
+          savedAudio === "de" ||
+          savedAudio === "fr" ||
+          savedAudio === "es"
+        ) {
+          setAudioLang(savedAudio);
+        }
+      } catch {
+        // ignore storage errors
+      }
+
       try {
         const [podRes, ttsRes] = await Promise.all([
           fetch("/api/podcast", { method: "GET" }),
@@ -520,38 +597,27 @@ export default function TtsStudio() {
           // ignore
         }
 
-        // Podcast status
         if (podData.available === false) {
           if (podData.code === "NO_API_KEY") {
-            applyPodcastDisabled("API Anahtarı Eklenmedi", undefined, false);
+            applyPodcastDisabled("NO_KEY", undefined, false);
           } else if (podData.code === "QUOTA_EXCEEDED") {
-            applyPodcastDisabled(
-              "Ücretsiz Limit Doldu",
-              podData.blockedUntil,
-              true
-            );
+            applyPodcastDisabled("QUOTA", podData.blockedUntil, true);
           }
         } else if (savedPodBlocked > Date.now()) {
-          applyPodcastDisabled("Ücretsiz Limit Doldu", savedPodBlocked, true);
+          applyPodcastDisabled("QUOTA", savedPodBlocked, true);
         }
 
-        // Gemini AI TTS voice status
         if (ttsData.geminiVoicesAvailable === false) {
-          applyAiVoicesDisabled(
-            ttsData.code === "NO_API_KEY"
-              ? "API Anahtarı Yok"
-              : "AI Ses Kotası Doldu",
-            ttsData.blockedUntil
-          );
+          applyAiVoicesDisabled(ttsData.blockedUntil);
         } else if (savedVoiceBlocked > Date.now()) {
-          applyAiVoicesDisabled("AI Ses Kotası Doldu", savedVoiceBlocked);
+          applyAiVoicesDisabled(savedVoiceBlocked);
         }
       } catch {
         // Keep defaults on transient offline check
       }
     };
 
-    void verifyOnMount();
+    void initPreferencesAndQuotas();
     return () => {
       cancelled = true;
     };
@@ -566,30 +632,32 @@ export default function TtsStudio() {
       URL.revokeObjectURL(previewUrlRef.current);
       previewUrlRef.current = null;
     }
-    setPreviewingVoice(null);
+    setPreviewingSlot(null);
   };
 
   const handleVoicePreview = async (
     e: React.MouseEvent,
-    targetVoice: VoiceId
+    targetSlot: VoiceSlotId
   ) => {
     e.stopPropagation();
 
-    if (previewingVoice === targetVoice) {
+    if (previewingSlot === targetSlot) {
       stopPreviewAudio();
       return;
     }
 
     stopPreviewAudio();
-    setLoadingPreviewVoice(targetVoice);
+    setLoadingPreviewSlot(targetSlot);
 
     try {
+      const actualVoice = resolveActualVoiceId(targetSlot, audioLang);
       const res = await fetch("/api/tts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          text: PREVIEW_SAMPLE_TEXT,
-          voice: targetVoice,
+          text: currentAudioLangCfg.previewSample,
+          voice: actualVoice,
+          audioLang,
           rate: selectedSpeed.rate,
           pitch: selectedTone.pitch,
           tone: selectedTone.toneKey,
@@ -603,9 +671,9 @@ export default function TtsStudio() {
           blockedUntil?: number;
         };
         if (errBody.code === "TTS_QUOTA_EXCEEDED") {
-          applyAiVoicesDisabled("AI Ses Kotası Doldu", errBody.blockedUntil);
+          applyAiVoicesDisabled(errBody.blockedUntil);
         }
-        throw new Error(errBody.error || "Ses önizlemesi alınamadı.");
+        throw new Error(errBody.error || "Preview failed.");
       }
 
       const buf = await res.arrayBuffer();
@@ -615,19 +683,17 @@ export default function TtsStudio() {
 
       const audio = new Audio(url);
       previewAudioRef.current = audio;
-      setPreviewingVoice(targetVoice);
+      setPreviewingSlot(targetSlot);
 
       audio.onended = () => stopPreviewAudio();
       audio.onerror = () => stopPreviewAudio();
 
       await audio.play();
     } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : "Önizleme oynatılamadı."
-      );
+      setErrorMessage(err instanceof Error ? err.message : "Preview failed.");
       stopPreviewAudio();
     } finally {
-      setLoadingPreviewVoice(null);
+      setLoadingPreviewSlot(null);
     }
   };
 
@@ -644,9 +710,7 @@ export default function TtsStudio() {
       lowerName.endsWith(".md");
 
     if (!isPdf && !isTextFile) {
-      setErrorMessage(
-        "Lütfen geçerli bir PDF (.pdf) veya metin (.txt, .md) dosyası seçin."
-      );
+      setErrorMessage(t.errInvalidFile);
       return;
     }
 
@@ -675,9 +739,7 @@ export default function TtsStudio() {
         );
 
         if (!extracted.trim()) {
-          setErrorMessage(
-            "Bu PDF içinde seçilebilir metin bulunamadı (taranmış görsel PDF olabilir)."
-          );
+          setErrorMessage(t.errEmptyPdf);
         } else {
           loadSmartSlicedText(extracted);
         }
@@ -692,17 +754,13 @@ export default function TtsStudio() {
         });
 
         if (!cleaned) {
-          setErrorMessage("Seçilen metin dosyası boş görünüyor.");
+          setErrorMessage(t.errEmptyTxt);
         } else {
           loadSmartSlicedText(cleaned);
         }
       }
     } catch (err) {
-      setErrorMessage(
-        err instanceof Error
-          ? `Dosya okunamadı: ${err.message}`
-          : "Dosya okunurken bir hata oluştu."
-      );
+      setErrorMessage(err instanceof Error ? err.message : "File read error.");
     } finally {
       setIsExtractingFile(false);
       setPdfProgress(null);
@@ -727,7 +785,7 @@ export default function TtsStudio() {
 
     if (requestedEnd - safeStart + 1 > MAX_MANUAL_PDF_PAGES) {
       setErrorMessage(
-        `Performans ve kota koruması için tek seferde en fazla ${MAX_MANUAL_PDF_PAGES} sayfa işlenebilir (${safeStart}–${safeEnd} arası seçildi).`
+        t.errMaxPagesClamped(MAX_MANUAL_PDF_PAGES, safeStart, safeEnd)
       );
     }
 
@@ -744,15 +802,13 @@ export default function TtsStudio() {
         (current, total) => setPdfProgress({ current, total })
       );
       if (!extracted.trim()) {
-        setErrorMessage("Seçilen sayfa aralığında metin bulunamadı.");
+        setErrorMessage(t.errEmptyRange);
       } else {
         loadSmartSlicedText(extracted);
       }
     } catch (err) {
       setErrorMessage(
-        err instanceof Error
-          ? `PDF sayfaları okunamadı: ${err.message}`
-          : "PDF sayfaları okunurken hata oluştu."
+        err instanceof Error ? err.message : "PDF extraction error."
       );
     } finally {
       setIsExtractingFile(false);
@@ -787,64 +843,19 @@ export default function TtsStudio() {
         setPdfFile(null);
         loadSmartSlicedText(clip);
       } else {
-        setErrorMessage("Panoda yapıştırılacak metin bulunamadı.");
+        setErrorMessage(t.errClipboardEmpty);
       }
     } catch {
-      setErrorMessage(
-        "Pano izni verilemedi; metin kutusuna basılı tutup yapıştırabilirsiniz."
-      );
+      setErrorMessage(t.errClipboardPerm);
     }
   };
 
-  const synthesizeTurnListWithEdgeFallback = async (
-    turns: PodcastTurn[],
-    femaleFallbackVoice: VoiceId,
-    maleFallbackVoice: VoiceId,
-    controller: AbortController,
-    onStepDone?: () => void
-  ): Promise<ArrayBuffer[]> => {
-    const ordered: ArrayBuffer[] = [];
-    for (let i = 0; i < turns.length; i++) {
-      if (controller.signal.aborted) break;
-      const turn = turns[i];
-      const v =
-        turn.speaker === "female" ? femaleFallbackVoice : maleFallbackVoice;
-      const ttsRes = await fetch("/api/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: turn.text,
-          voice: v,
-          rate: selectedSpeed.rate,
-          pitch: selectedTone.pitch,
-          tone: selectedTone.toneKey,
-        }),
-        signal: controller.signal,
-      });
-      if (!ttsRes.ok) {
-        const errBody = (await ttsRes.json().catch(() => ({}))) as {
-          error?: string;
-        };
-        throw new Error(errBody.error || "Yedek seslendirme başarısız oldu.");
-      }
-      ordered.push(await ttsRes.arrayBuffer());
-      onStepDone?.();
-    }
-    return ordered;
-  };
-
-  const waitWithCountdown = async (
-    seconds: number,
-    signal: AbortSignal,
-    labelPrefix: string
-  ) => {
+  const waitWithCountdown = async (seconds: number, signal: AbortSignal) => {
     for (let rem = seconds; rem > 0; rem--) {
       if (signal.aborted) {
         throw new DOMException("Aborted", "AbortError");
       }
-      setProcessStatus(
-        `${labelPrefix} (${rem} sn)... Otomatik devam edecek`
-      );
+      setProcessStatus(t.statusWaitingRpm(rem));
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(resolve, 1000);
         const onAbort = () => {
@@ -856,21 +867,59 @@ export default function TtsStudio() {
     }
   };
 
+  const synthesizeTurnListWithEdgeFallback = async (
+    turns: PodcastTurn[],
+    controller: AbortController
+  ): Promise<ArrayBuffer[]> => {
+    const ordered: ArrayBuffer[] = [];
+    const femEdge = currentAudioLangCfg.edgeFemaleVoice;
+    const maleEdge = currentAudioLangCfg.edgeMaleVoice;
+
+    for (let i = 0; i < turns.length; i++) {
+      if (controller.signal.aborted) break;
+      const turn = turns[i];
+      const v = turn.speaker === "female" ? femEdge : maleEdge;
+      const ttsRes = await fetch("/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: turn.text,
+          voice: v,
+          audioLang,
+          rate: selectedSpeed.rate,
+          pitch: selectedTone.pitch,
+          tone: selectedTone.toneKey,
+        }),
+        signal: controller.signal,
+      });
+      if (!ttsRes.ok) {
+        const errBody = (await ttsRes.json().catch(() => ({}))) as {
+          error?: string;
+        };
+        throw new Error(errBody.error || "Fallback TTS failed.");
+      }
+      ordered.push(await ttsRes.arrayBuffer());
+    }
+    return ordered;
+  };
+
   const handleGeneratePodcast = async (controller: AbortController) => {
     const cleanedSource = podcastClean
       ? cleanForPodcastListening(sourceText)
       : normalizeText(sourceText);
 
     if (!cleanedSource) {
-      throw new Error("Lütfen podcast için geçerli bir metin veya dosya girin.");
+      throw new Error(t.errNoInput);
     }
 
     const femaleOpt =
-      VOICE_OPTIONS.find((v) => v.id === femaleHostVoice) ?? VOICE_OPTIONS[0];
+      VOICE_SLOTS.find((v) => v.slot === femaleHostSlot) ?? VOICE_SLOTS[0];
     const maleOpt =
-      VOICE_OPTIONS.find((v) => v.id === maleHostVoice) ?? VOICE_OPTIONS[4];
+      VOICE_SLOTS.find((v) => v.slot === maleHostSlot) ?? VOICE_SLOTS[4];
 
-    // Since chapters are already sliced to <= 25k-35k chars, send 1 request per chapter
+    const femaleDisplayName = getVoiceDisplayName(femaleOpt.slot, audioLang);
+    const maleDisplayName = getVoiceDisplayName(maleOpt.slot, audioLang);
+
     const partsCount =
       podcastLength === "detailed" && cleanedSource.length > 34_000 ? 2 : 1;
     const sections = splitIntoBalancedSections(cleanedSource, partsCount);
@@ -884,8 +933,8 @@ export default function TtsStudio() {
       const requestPodcastSection = async (isRetryAfterWait: boolean) => {
         setProcessStatus(
           sections.length > 1
-            ? `Podcast senaryosu yazılıyor (Bölüm ${p + 1}/${sections.length})...`
-            : `${femaleOpt.name} & ${maleOpt.name} için podcast diyaloğu yazılıyor...`
+            ? t.statusWritingScriptPart(p + 1, sections.length)
+            : t.statusWritingScript(femaleDisplayName, maleDisplayName)
         );
 
         return fetch("/api/podcast", {
@@ -893,8 +942,9 @@ export default function TtsStudio() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             text: sections[p],
-            femaleName: femaleOpt.name,
-            maleName: maleOpt.name,
+            targetLang: audioLang,
+            femaleName: femaleDisplayName,
+            maleName: maleDisplayName,
             length: podcastLength,
             partIndex: p,
             totalParts: sections.length,
@@ -917,30 +967,18 @@ export default function TtsStudio() {
         if (firstErr.code === "RATE_LIMITED_RPM") {
           await waitWithCountdown(
             firstErr.retryAfterSeconds ?? 26,
-            controller.signal,
-            "Dakikalık ücretsiz senaryo hız sınırı bekleniyor"
+            controller.signal
           );
           res = await requestPodcastSection(true);
         } else {
           if (firstErr.code === "QUOTA_EXCEEDED") {
-            applyPodcastDisabled(
-              "Ücretsiz Limit Doldu",
-              firstErr.blockedUntil,
-              true
-            );
-          } else if (
-            firstErr.code === "NO_API_KEY" ||
-            firstErr.code === "INVALID_API_KEY"
-          ) {
-            applyPodcastDisabled(
-              "API Anahtarı Geçersiz/Eksik",
-              undefined,
-              false
-            );
+            applyPodcastDisabled("QUOTA", firstErr.blockedUntil, true);
+          } else if (firstErr.code === "NO_API_KEY") {
+            applyPodcastDisabled("NO_KEY", undefined, false);
+          } else if (firstErr.code === "INVALID_API_KEY") {
+            applyPodcastDisabled("INVALID_KEY", undefined, false);
           }
-          throw new Error(
-            firstErr.error || "Podcast senaryosu oluşturulamadı."
-          );
+          throw new Error(firstErr.error || "Podcast generation failed.");
         }
       }
 
@@ -951,13 +989,9 @@ export default function TtsStudio() {
           blockedUntil?: number;
         };
         if (retryErr.code === "QUOTA_EXCEEDED") {
-          applyPodcastDisabled(
-            "Ücretsiz Limit Doldu",
-            retryErr.blockedUntil,
-            true
-          );
+          applyPodcastDisabled("QUOTA", retryErr.blockedUntil, true);
         }
-        throw new Error(retryErr.error || "Podcast senaryosu oluşturulamadı.");
+        throw new Error(retryErr.error || "Podcast generation failed.");
       }
 
       const data = (await res.json()) as PodcastScriptResponse;
@@ -968,26 +1002,26 @@ export default function TtsStudio() {
     }
 
     if (allTurns.length === 0) {
-      throw new Error("Podcast diyalog satırı üretilemedi.");
+      throw new Error("Empty podcast script.");
     }
 
     setEpisodeTitle(generatedTitle);
-    const labeledTurns = allTurns.map((t) => ({
-      speaker: t.speaker,
-      speakerName: t.speaker === "female" ? femaleOpt.name : maleOpt.name,
-      text: t.text,
+    const labeledTurns = allTurns.map((turn) => ({
+      speaker: turn.speaker,
+      speakerName:
+        turn.speaker === "female" ? femaleDisplayName : maleDisplayName,
+      text: turn.text,
     }));
     setPodcastTurnsOutput(labeledTurns);
 
     const useGeminiMultiSpeaker =
       femaleOpt.engine === "gemini" &&
       maleOpt.engine === "gemini" &&
-      !aiVoicesDisabledReason;
+      !aiVoicesDisabled;
 
     const audioParts: ArrayBuffer[] = [];
 
     if (useGeminiMultiSpeaker) {
-      // Group dialogue into 16-turn multi-speaker scenes (~1-2 requests total per chapter!)
       const turnBatches = chunkArray(allTurns, 16);
       setTotalChunks(turnBatches.length);
       setCompletedChunks(0);
@@ -997,7 +1031,12 @@ export default function TtsStudio() {
 
         const sendMultiSpeakerBatch = async (isRetryAfterWait: boolean) => {
           setProcessStatus(
-            `AI İnsan Sesleri kaydediliyor (${femaleOpt.name} & ${maleOpt.name}) — Sahne ${b + 1} / ${turnBatches.length}...`
+            t.statusRecordingAiScene(
+              femaleDisplayName,
+              maleDisplayName,
+              b + 1,
+              turnBatches.length
+            )
           );
 
           return fetch("/api/tts", {
@@ -1005,8 +1044,9 @@ export default function TtsStudio() {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               turns: turnBatches[b],
-              femaleVoice: femaleOpt.id,
-              maleVoice: maleOpt.id,
+              femaleVoice: femaleOpt.slot,
+              maleVoice: maleOpt.slot,
+              audioLang,
               rate: selectedSpeed.rate,
               tone: selectedTone.toneKey,
               isRetryAfterWait,
@@ -1028,8 +1068,7 @@ export default function TtsStudio() {
           if (errBody.code === "TTS_RATE_LIMITED_RPM") {
             await waitWithCountdown(
               errBody.retryAfterSeconds ?? 26,
-              controller.signal,
-              "Dakikalık ücretsiz AI ses sınırı bekleniyor"
+              controller.signal
             );
             ttsRes = await sendMultiSpeakerBatch(true);
             if (!ttsRes.ok) {
@@ -1042,23 +1081,15 @@ export default function TtsStudio() {
           }
 
           if (!ttsRes.ok) {
-            // Seamless automatic fallback to unlimited Turkish voices if daily Gemini TTS quota is exhausted!
             if (
               errBody.code === "TTS_QUOTA_EXCEEDED" ||
               errBody.code === "TTS_RATE_LIMITED_RPM"
             ) {
-              applyAiVoicesDisabled(
-                "AI Ses Kotası Doldu",
-                errBody.blockedUntil
-              );
+              applyAiVoicesDisabled(errBody.blockedUntil);
               const remainingTurns = turnBatches.slice(b).flat();
-              setProcessStatus(
-                "Günlük AI ses kotası doldu; kalan kısımlar sınırsız Türkçe seslerle tamamlanıyor..."
-              );
+              setProcessStatus(t.statusFallbackVoices);
               const fallbackBuffers = await synthesizeTurnListWithEdgeFallback(
                 remainingTurns,
-                "tr-TR-EmelNeural",
-                "tr-TR-AhmetNeural",
                 controller
               );
               audioParts.push(...fallbackBuffers);
@@ -1066,10 +1097,7 @@ export default function TtsStudio() {
               break;
             }
 
-            throw new Error(
-              errBody.error ||
-                `Podcast ses kaydı başarısız oldu (Sahne ${b + 1}).`
-            );
+            throw new Error(errBody.error || "Podcast TTS failed.");
           }
         }
 
@@ -1077,20 +1105,20 @@ export default function TtsStudio() {
         setCompletedChunks(b + 1);
       }
     } else {
-      // One or both selected voices are Edge TTS (or AI voices are disabled)
       setTotalChunks(allTurns.length);
       setCompletedChunks(0);
 
       for (let i = 0; i < allTurns.length; i++) {
         if (controller.signal.aborted) break;
         const turn = allTurns[i];
-        const targetVoice =
-          turn.speaker === "female" ? femaleHostVoice : maleHostVoice;
+        const chosenSlot =
+          turn.speaker === "female" ? femaleHostSlot : maleHostSlot;
+        const actualVoice = resolveActualVoiceId(chosenSlot, audioLang);
         const speakerLabel =
-          turn.speaker === "female" ? femaleOpt.name : maleOpt.name;
+          turn.speaker === "female" ? femaleDisplayName : maleDisplayName;
 
         setProcessStatus(
-          `Diyalog seslendiriliyor (${speakerLabel}): ${i + 1} / ${allTurns.length}`
+          t.statusVoicingTurn(speakerLabel, i + 1, allTurns.length)
         );
 
         const ttsRes = await fetch("/api/tts", {
@@ -1098,7 +1126,8 @@ export default function TtsStudio() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             text: turn.text,
-            voice: targetVoice,
+            voice: actualVoice,
+            audioLang,
             rate: selectedSpeed.rate,
             pitch: selectedTone.pitch,
             tone: selectedTone.toneKey,
@@ -1110,9 +1139,7 @@ export default function TtsStudio() {
           const errBody = (await ttsRes.json().catch(() => ({}))) as {
             error?: string;
           };
-          throw new Error(
-            errBody.error || `Seslendirme başarısız oldu (Satır ${i + 1}).`
-          );
+          throw new Error(errBody.error || "Dialogue TTS failed.");
         }
 
         audioParts.push(await ttsRes.arrayBuffer());
@@ -1128,14 +1155,16 @@ export default function TtsStudio() {
         docMeta?.kind === "pdf" &&
         docMeta.numPages &&
         (startPage !== 1 || endPage !== docMeta.numPages)
-          ? `-s${startPage}-${endPage}`
+          ? `-p${startPage}-${endPage}`
           : textParts.length > 1
-            ? `-bolum-${activeTextPartIndex + 1}`
+            ? `-part-${activeTextPartIndex + 1}`
             : "";
+      const fSlug = slugifyText(femaleDisplayName, 12);
+      const mSlug = slugifyText(maleDisplayName, 12);
       setAudioUrl(url);
       setAudioSize(mergedBlob.size);
       setAudioFileName(
-        `${baseName}${partTag}-podcast-${femaleOpt.shortSlug}-${maleOpt.shortSlug}.mp3`
+        `${baseName}${partTag}-${audioLang}-podcast-${fSlug}-${mSlug}.mp3`
       );
       setIsPartialAudio(controller.signal.aborted);
     }
@@ -1146,9 +1175,7 @@ export default function TtsStudio() {
     setErrorMessage(null);
 
     if (!sourceText.trim()) {
-      setErrorMessage(
-        "Lütfen metin kutusuna bir metin girin veya dosya yükleyin."
-      );
+      setErrorMessage(t.errNoInput);
       return;
     }
 
@@ -1160,13 +1187,12 @@ export default function TtsStudio() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    // Keep mobile screen awake while generating MP3
     let wakeLockSentinel: WakeLockSentinel | null = null;
     if (typeof navigator !== "undefined" && "wakeLock" in navigator) {
       try {
         wakeLockSentinel = await navigator.wakeLock.request("screen");
       } catch {
-        // ignore if unsupported or low battery mode
+        // ignore
       }
     }
 
@@ -1192,9 +1218,7 @@ export default function TtsStudio() {
       } catch (err) {
         if (!(err instanceof DOMException && err.name === "AbortError")) {
           setErrorMessage(
-            err instanceof Error
-              ? err.message
-              : "Podcast oluşturulurken beklenmeyen bir hata oluştu."
+            err instanceof Error ? err.message : "Podcast generation failed."
           );
         }
       } finally {
@@ -1206,7 +1230,7 @@ export default function TtsStudio() {
       return;
     }
 
-    // Single-voice verbatim mode (en-to-tr or tr-direct)
+    // Single-voice verbatim mode (translate-read or direct-read)
     const chunks = splitIntoChunks(
       sourceText,
       chunkSizeForSingleMode,
@@ -1215,14 +1239,14 @@ export default function TtsStudio() {
     if (chunks.length === 0) {
       releaseWakeLock();
       setIsProcessing(false);
-      setErrorMessage("Seslendirilecek geçerli metin bulunamadı.");
+      setErrorMessage(t.errNoInput);
       return;
     }
 
     setTotalChunks(chunks.length);
     const audioParts: ArrayBuffer[] = [];
     const translatedParts: string[] = [];
-    let activeVoiceForRun: VoiceId = singleVoice;
+    let activeSlotForRun: VoiceSlotId = singleVoiceSlot;
 
     try {
       for (let i = 0; i < chunks.length; i++) {
@@ -1230,15 +1254,17 @@ export default function TtsStudio() {
 
         let textForTts = chunks[i];
 
-        if (mode === "en-to-tr") {
-          setProcessStatus(
-            `Parça ${i + 1} / ${chunks.length} Türkçeye çevriliyor...`
-          );
+        if (mode === "translate-read") {
+          setProcessStatus(t.statusTranslatingChunk(i + 1, chunks.length));
 
           const trRes = await fetch("/api/translate", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text: chunks[i], sourceLang: "en" }),
+            body: JSON.stringify({
+              text: chunks[i],
+              sourceLang: "auto",
+              targetLang: audioLang,
+            }),
             signal: controller.signal,
           });
 
@@ -1246,9 +1272,7 @@ export default function TtsStudio() {
             const errBody = (await trRes.json().catch(() => ({}))) as {
               error?: string;
             };
-            throw new Error(
-              errBody.error || `Çeviri başarısız oldu (Parça ${i + 1}).`
-            );
+            throw new Error(errBody.error || "Translation failed.");
           }
 
           const trData = (await trRes.json()) as { translatedText: string };
@@ -1259,22 +1283,28 @@ export default function TtsStudio() {
 
         if (controller.signal.aborted) break;
 
-        setProcessStatus(
-          `Parça ${i + 1} / ${chunks.length} seslendiriliyor...`
-        );
+        setProcessStatus(t.statusVoicingChunk(i + 1, chunks.length));
 
-        let ttsRes = await fetch("/api/tts", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            text: textForTts,
-            voice: activeVoiceForRun,
-            rate: selectedSpeed.rate,
-            pitch: selectedTone.pitch,
-            tone: selectedTone.toneKey,
-          }),
-          signal: controller.signal,
-        });
+        const callSingleChunkTts = async (
+          slotToUse: VoiceSlotId,
+          isRetryAfterWait: boolean
+        ) =>
+          fetch("/api/tts", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              text: textForTts,
+              voice: resolveActualVoiceId(slotToUse, audioLang),
+              audioLang,
+              rate: selectedSpeed.rate,
+              pitch: selectedTone.pitch,
+              tone: selectedTone.toneKey,
+              isRetryAfterWait,
+            }),
+            signal: controller.signal,
+          });
+
+        let ttsRes = await callSingleChunkTts(activeSlotForRun, false);
 
         if (!ttsRes.ok) {
           let errBody = (await ttsRes.json().catch(() => ({}))) as {
@@ -1287,22 +1317,9 @@ export default function TtsStudio() {
           if (errBody.code === "TTS_RATE_LIMITED_RPM") {
             await waitWithCountdown(
               errBody.retryAfterSeconds ?? 26,
-              controller.signal,
-              "Dakikalık ücretsiz AI ses sınırı bekleniyor"
+              controller.signal
             );
-            ttsRes = await fetch("/api/tts", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                text: textForTts,
-                voice: activeVoiceForRun,
-                rate: selectedSpeed.rate,
-                pitch: selectedTone.pitch,
-                tone: selectedTone.toneKey,
-                isRetryAfterWait: true,
-              }),
-              signal: controller.signal,
-            });
+            ttsRes = await callSingleChunkTts(activeSlotForRun, true);
             if (!ttsRes.ok) {
               errBody = (await ttsRes.json().catch(() => ({}))) as {
                 error?: string;
@@ -1317,38 +1334,21 @@ export default function TtsStudio() {
               errBody.code === "TTS_QUOTA_EXCEEDED" ||
               errBody.code === "TTS_RATE_LIMITED_RPM"
             ) {
-              applyAiVoicesDisabled(
-                "AI Ses Kotası Doldu",
-                errBody.blockedUntil
-              );
-              const fallbackEdge: VoiceId =
+              applyAiVoicesDisabled(errBody.blockedUntil);
+              const fallbackSlot: VoiceSlotId =
                 singleVoiceMeta.gender === "female"
-                  ? "tr-TR-EmelNeural"
-                  : "tr-TR-AhmetNeural";
-              activeVoiceForRun = fallbackEdge;
-
-              ttsRes = await fetch("/api/tts", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  text: textForTts,
-                  voice: fallbackEdge,
-                  rate: selectedSpeed.rate,
-                  pitch: selectedTone.pitch,
-                  tone: selectedTone.toneKey,
-                }),
-                signal: controller.signal,
-              });
+                  ? "EDGE_FEMALE"
+                  : "EDGE_MALE";
+              activeSlotForRun = fallbackSlot;
+              ttsRes = await callSingleChunkTts(fallbackSlot, false);
             } else {
-              throw new Error(
-                errBody.error || `Seslendirme başarısız oldu (Parça ${i + 1}).`
-              );
+              throw new Error(errBody.error || "TTS failed.");
             }
           }
         }
 
         if (!ttsRes.ok) {
-          throw new Error(`Seslendirme başarısız oldu (Parça ${i + 1}).`);
+          throw new Error("TTS failed.");
         }
 
         const audioBuffer = await ttsRes.arrayBuffer();
@@ -1360,21 +1360,24 @@ export default function TtsStudio() {
         const mergedBlob = new Blob(audioParts, { type: "audio/mpeg" });
         const url = URL.createObjectURL(mergedBlob);
         const baseName = buildAudioBaseName(docMeta, sourceText);
-        const voiceShort =
-          VOICE_OPTIONS.find((v) => v.id === activeVoiceForRun)?.shortSlug ??
-          "ses";
+        const voiceSlug = slugifyText(
+          getVoiceDisplayName(activeSlotForRun, audioLang),
+          14
+        );
         const rangeSuffix =
           docMeta?.kind === "pdf" &&
           docMeta.numPages &&
           (startPage !== 1 || endPage !== docMeta.numPages)
-            ? `-s${startPage}-${endPage}`
+            ? `-p${startPage}-${endPage}`
             : textParts.length > 1
-              ? `-bolum-${activeTextPartIndex + 1}`
+              ? `-part-${activeTextPartIndex + 1}`
               : "";
 
         setAudioUrl(url);
         setAudioSize(mergedBlob.size);
-        setAudioFileName(`${baseName}${rangeSuffix}-tr-${voiceShort}.mp3`);
+        setAudioFileName(
+          `${baseName}${rangeSuffix}-${audioLang}-${voiceSlug}.mp3`
+        );
         setIsPartialAudio(audioParts.length < chunks.length);
       }
     } catch (err) {
@@ -1384,21 +1387,19 @@ export default function TtsStudio() {
           const url = URL.createObjectURL(mergedBlob);
           setAudioUrl(url);
           setAudioSize(mergedBlob.size);
-          setAudioFileName("kismi-sesli-metin.mp3");
+          setAudioFileName(`partial-${audioLang}.mp3`);
           setIsPartialAudio(true);
         }
       } else {
         setErrorMessage(
-          err instanceof Error
-            ? err.message
-            : "İşlem sırasında beklenmeyen bir hata oluştu."
+          err instanceof Error ? err.message : "Unexpected error."
         );
         if (audioParts.length > 0) {
           const mergedBlob = new Blob(audioParts, { type: "audio/mpeg" });
           const url = URL.createObjectURL(mergedBlob);
           setAudioUrl(url);
           setAudioSize(mergedBlob.size);
-          setAudioFileName("kismi-sesli-metin.mp3");
+          setAudioFileName(`partial-${audioLang}.mp3`);
           setIsPartialAudio(true);
         }
       }
@@ -1418,7 +1419,7 @@ export default function TtsStudio() {
     const textToCopy =
       podcastTurnsOutput.length > 0
         ? podcastTurnsOutput
-            .map((t) => `${t.speakerName}: ${t.text}`)
+            .map((turn) => `${turn.speakerName}: ${turn.text}`)
             .join("\n\n")
         : translatedOutput;
     if (!textToCopy) return;
@@ -1427,62 +1428,147 @@ export default function TtsStudio() {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
-      // ignore clipboard errors
+      // ignore
     }
   };
+
+  const podcastDisabledLabel =
+    podcastDisabledCode === "QUOTA"
+      ? t.quotaExceededBadge
+      : podcastDisabledCode === "NO_KEY"
+        ? t.noApiKeyBadge
+        : podcastDisabledCode === "INVALID_KEY"
+          ? t.invalidApiKeyBadge
+          : null;
 
   const progressPercent =
     totalChunks > 0 ? Math.round((completedChunks / totalChunks) * 100) : 0;
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 selection:bg-indigo-500/30">
-      <div className="mx-auto max-w-3xl px-4 py-6 sm:px-6 sm:py-10">
+    <div className="min-h-screen bg-slate-50 text-slate-900 transition-colors duration-200 selection:bg-indigo-500/20 dark:bg-slate-950 dark:text-slate-100 dark:selection:bg-indigo-500/30">
+      <div className="mx-auto max-w-3xl px-4 py-5 sm:px-6 sm:py-9">
+        {/* Top Bar: UI Language Switcher + Light/Dark Theme Switcher */}
+        <div className="mb-5 flex items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-1.5 rounded-full border border-indigo-500/25 bg-indigo-500/10 px-3 py-1 text-[11px] font-medium text-indigo-700 dark:border-indigo-500/30 dark:text-indigo-300">
+            <Headphones className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{t.badgeTop}</span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {/* UI Language Toggle (TR / EN) */}
+            <div
+              className="inline-flex items-center rounded-xl border border-slate-200 bg-white p-0.5 shadow-xs dark:border-slate-800 dark:bg-slate-900"
+              role="group"
+              aria-label="Interface language"
+            >
+              {(["tr", "en"] as const).map((lng) => (
+                <button
+                  key={lng}
+                  type="button"
+                  onClick={() => handleSelectUiLang(lng)}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-semibold uppercase transition ${
+                    uiLang === lng
+                      ? "bg-indigo-600 text-white shadow-xs"
+                      : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
+                  }`}
+                >
+                  {lng}
+                </button>
+              ))}
+            </div>
+
+            {/* Theme Toggle (Light / Dark) */}
+            <button
+              type="button"
+              onClick={handleToggleTheme}
+              title={theme === "dark" ? t.themeLight : t.themeDark}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 shadow-xs transition hover:border-slate-300 hover:text-slate-950 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-700 dark:hover:text-white"
+            >
+              {theme === "dark" ? (
+                <>
+                  <Sun className="h-3.5 w-3.5 text-amber-400" />
+                  <span className="hidden sm:inline">{t.themeLight}</span>
+                </>
+              ) : (
+                <>
+                  <Moon className="h-3.5 w-3.5 text-indigo-600" />
+                  <span className="hidden sm:inline">{t.themeDark}</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
         {/* Header */}
         <header className="mb-6 text-center sm:mb-8">
-          <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-3 py-1 text-xs font-medium text-indigo-300">
-            <Headphones className="h-3.5 w-3.5" />
-            Gerçek AI İnsan Sesleri · 2 Kişilik Podcast &amp; MP3
-          </div>
-          <h1 className="text-2xl font-bold tracking-tight text-white sm:text-4xl">
-            Sesli Okuyucu &amp; Podcast
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900 sm:text-4xl dark:text-white">
+            {t.title}
           </h1>
-          <p className="mt-2 text-sm text-slate-400 sm:text-base">
-            PDF veya metinleri gerçek insan sesleriyle 2 sunuculu doğal Türkçe
-            podcaste dönüştürün ya da doğrudan MP3 olarak indirin.
+          <p className="mt-2 text-sm text-slate-600 sm:text-base dark:text-slate-400">
+            {t.subtitle}
           </p>
         </header>
 
         {/* Main Card */}
         <main className="space-y-5">
-          {/* Mode Selector */}
-          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:p-5 space-y-3.5">
-            <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400">
-              1. İşlem Modu
+          {/* Section 1: Output Language & Mode Selector */}
+          <section className="space-y-4 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-xs sm:p-5 dark:border-slate-800 dark:bg-slate-900/70 dark:shadow-none">
+            <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              {t.section1Title}
             </label>
+
+            {/* Output Spoken Language Selector (TR / EN / DE / FR / ES) */}
+            <div className="space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400">
+                <Globe className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
+                <span>{t.outputLangLabel}</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                {AUDIO_LANG_LIST.map((langItem) => {
+                  const isActive = audioLang === langItem.code;
+                  return (
+                    <button
+                      key={langItem.code}
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() => handleSelectAudioLang(langItem.code)}
+                      className={`flex items-center justify-center gap-1.5 rounded-xl border px-2.5 py-2 text-xs font-semibold transition ${
+                        isActive
+                          ? "border-indigo-500 bg-indigo-50 text-indigo-950 shadow-xs dark:bg-indigo-500/20 dark:text-white"
+                          : "border-slate-200 bg-slate-50/70 text-slate-700 hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300 dark:hover:border-slate-700"
+                      }`}
+                    >
+                      <span>{langItem.flag}</span>
+                      <span>{langItem.nativeLabel}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             {/* Featured 2-Host Podcast Card */}
             <div className="relative">
               <button
                 type="button"
-                disabled={isProcessing || Boolean(podcastDisabledReason)}
+                disabled={isProcessing || Boolean(podcastDisabledLabel)}
                 onClick={() => {
-                  if (!podcastDisabledReason) setMode("podcast-2host");
+                  if (!podcastDisabledLabel) setMode("podcast-2host");
                 }}
                 className={`flex w-full items-center gap-3.5 rounded-xl border p-3.5 text-left transition ${
-                  podcastDisabledReason
-                    ? "cursor-not-allowed border-slate-800/80 bg-slate-950/40 text-slate-500 opacity-65"
+                  podcastDisabledLabel
+                    ? "cursor-not-allowed border-slate-200 bg-slate-100/70 text-slate-400 opacity-70 dark:border-slate-800/80 dark:bg-slate-950/40 dark:text-slate-500"
                     : mode === "podcast-2host"
-                      ? "border-indigo-500 bg-indigo-500/15 text-white shadow-sm shadow-indigo-500/10"
-                      : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
+                      ? "border-indigo-500 bg-indigo-50/90 text-slate-900 shadow-xs shadow-indigo-500/10 dark:bg-indigo-500/15 dark:text-white"
+                      : "border-slate-200 bg-slate-50/70 text-slate-700 hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300 dark:hover:border-slate-700"
                 }`}
               >
                 <div
                   className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl ${
-                    podcastDisabledReason
-                      ? "bg-slate-900 text-slate-600"
+                    podcastDisabledLabel
+                      ? "bg-slate-200 text-slate-400 dark:bg-slate-900 dark:text-slate-600"
                       : mode === "podcast-2host"
-                        ? "bg-indigo-500 text-white"
-                        : "bg-slate-800 text-slate-400"
+                        ? "bg-indigo-600 text-white dark:bg-indigo-500"
+                        : "bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
                   }`}
                 >
                   <Mic2 className="h-5 w-5" />
@@ -1490,36 +1576,36 @@ export default function TtsStudio() {
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold">
-                      2 Kişilik Podcast (Konuyu Sohbetle Anlat)
+                      {t.podcastCardTitle}
                     </span>
-                    {podcastDisabledReason ? (
-                      <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
-                        {podcastDisabledReason}
+                    {podcastDisabledLabel ? (
+                      <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                        {podcastDisabledLabel}
                       </span>
                     ) : (
-                      <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
-                        NotebookLM Tarzı
+                      <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
+                        {t.podcastCardBadge}
                       </span>
                     )}
                   </div>
-                  <div className="mt-0.5 text-xs text-slate-400">
-                    {podcastDisabledReason
-                      ? "Ücretsiz kota dolduğu için bu seçenek kapatıldı; aşağıdaki Birebir Seslendirme modlarını sınırsız kullanabilirsiniz."
-                      : "İngilizce veya Türkçe içeriği kadın & erkek iki gerçek insan sesinin doğal sohbetiyle dinleyin"}
+                  <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    {podcastDisabledLabel
+                      ? t.podcastCardDisabledDesc
+                      : t.podcastCardDesc(targetLangDisplayName)}
                   </div>
                 </div>
               </button>
 
-              {(podcastDisabledReason || aiVoicesDisabledReason) &&
-                (canRetryPodcastCheck || Boolean(aiVoicesDisabledReason)) &&
+              {(podcastDisabledLabel || aiVoicesDisabled) &&
+                (canRetryPodcastCheck || aiVoicesDisabled) &&
                 !isProcessing && (
                   <div className="mt-1.5 flex justify-end">
                     <button
                       type="button"
                       onClick={() => void recheckAllQuotas()}
-                      className="text-[11px] font-medium text-indigo-400 hover:text-indigo-300"
+                      className="text-[11px] font-medium text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
                     >
-                      Kotayı tekrar kontrol et
+                      {t.recheckQuotaBtn}
                     </button>
                   </div>
                 )}
@@ -1530,28 +1616,28 @@ export default function TtsStudio() {
               <button
                 type="button"
                 disabled={isProcessing}
-                onClick={() => setMode("en-to-tr")}
+                onClick={() => setMode("translate-read")}
                 className={`flex items-center gap-3 rounded-xl border p-3 text-left transition ${
-                  mode === "en-to-tr"
-                    ? "border-indigo-500 bg-indigo-500/15 text-white shadow-sm shadow-indigo-500/10"
-                    : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
+                  mode === "translate-read"
+                    ? "border-indigo-500 bg-indigo-50/90 text-slate-900 shadow-xs shadow-indigo-500/10 dark:bg-indigo-500/15 dark:text-white"
+                    : "border-slate-200 bg-slate-50/70 text-slate-700 hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300 dark:hover:border-slate-700"
                 }`}
               >
                 <div
                   className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
-                    mode === "en-to-tr"
-                      ? "bg-indigo-500 text-white"
-                      : "bg-slate-800 text-slate-400"
+                    mode === "translate-read"
+                      ? "bg-indigo-600 text-white dark:bg-indigo-500"
+                      : "bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
                   }`}
                 >
                   <Languages className="h-4 w-4" />
                 </div>
                 <div>
                   <div className="text-sm font-semibold">
-                    İngilizce → Türkçe (Birebir)
+                    {t.translateModeTitle(targetLangDisplayName)}
                   </div>
-                  <div className="text-xs text-slate-400">
-                    Metni cümle cümle çevirip oku
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    {t.translateModeDesc(targetLangDisplayName)}
                   </div>
                 </div>
               </button>
@@ -1559,41 +1645,41 @@ export default function TtsStudio() {
               <button
                 type="button"
                 disabled={isProcessing}
-                onClick={() => setMode("tr-direct")}
+                onClick={() => setMode("direct-read")}
                 className={`flex items-center gap-3 rounded-xl border p-3 text-left transition ${
-                  mode === "tr-direct"
-                    ? "border-indigo-500 bg-indigo-500/15 text-white shadow-sm shadow-indigo-500/10"
-                    : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
+                  mode === "direct-read"
+                    ? "border-indigo-500 bg-indigo-50/90 text-slate-900 shadow-xs shadow-indigo-500/10 dark:bg-indigo-500/15 dark:text-white"
+                    : "border-slate-200 bg-slate-50/70 text-slate-700 hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300 dark:hover:border-slate-700"
                 }`}
               >
                 <div
                   className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
-                    mode === "tr-direct"
-                      ? "bg-indigo-500 text-white"
-                      : "bg-slate-800 text-slate-400"
+                    mode === "direct-read"
+                      ? "bg-indigo-600 text-white dark:bg-indigo-500"
+                      : "bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
                   }`}
                 >
                   <Volume2 className="h-4 w-4" />
                 </div>
                 <div>
                   <div className="text-sm font-semibold">
-                    Direkt Türkçe (Birebir)
+                    {t.directModeTitle(targetLangDisplayName)}
                   </div>
-                  <div className="text-xs text-slate-400">
-                    Türkçe metni değiştirmeden oku
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    {t.directModeDesc}
                   </div>
                 </div>
               </button>
             </div>
 
-            {/* Podcast Length Picker (only shown in 2-host podcast mode) */}
+            {/* Podcast Length Picker */}
             {mode === "podcast-2host" && (
-              <div className="border-t border-slate-800/80 pt-3">
-                <span className="mb-2 block text-xs text-slate-400">
-                  Podcast Bölüm Uzunluğu
+              <div className="border-t border-slate-200 pt-3 dark:border-slate-800/80">
+                <span className="mb-2 block text-xs text-slate-500 dark:text-slate-400">
+                  {t.podcastLengthLabel}
                 </span>
                 <div className="grid grid-cols-3 gap-2">
-                  {PODCAST_LENGTH_OPTIONS.map((opt) => (
+                  {PODCAST_LENGTH_IDS.map((opt) => (
                     <button
                       key={opt.id}
                       type="button"
@@ -1601,13 +1687,15 @@ export default function TtsStudio() {
                       onClick={() => setPodcastLength(opt.id)}
                       className={`rounded-xl border px-2.5 py-2 text-center transition ${
                         podcastLength === opt.id
-                          ? "border-indigo-500 bg-indigo-500/20 text-white"
-                          : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                          ? "border-indigo-500 bg-indigo-50 text-indigo-950 dark:bg-indigo-500/20 dark:text-white"
+                          : "border-slate-200 bg-slate-50/70 text-slate-600 hover:border-slate-300 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:text-slate-200"
                       }`}
                     >
-                      <div className="text-xs font-semibold">{opt.label}</div>
-                      <div className="text-[11px] text-slate-400">
-                        {opt.desc}
+                      <div className="text-xs font-semibold">
+                        {t[opt.labelKey]}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {uiLang === "tr" ? opt.descTr : opt.descEn}
                       </div>
                     </button>
                   ))}
@@ -1616,25 +1704,25 @@ export default function TtsStudio() {
             )}
           </section>
 
-          {/* Unified Input Section: Both Direct Text AND PDF/TXT File Upload */}
-          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:p-5 space-y-4">
+          {/* Section 2: Unified Text & PDF/TXT Upload */}
+          <section className="space-y-4 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-xs sm:p-5 dark:border-slate-800 dark:bg-slate-900/70 dark:shadow-none">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                2. Metin Girin veya Dosya Yükleyin
+              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                {t.section2Title}
               </span>
-              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
+              <label className="inline-flex cursor-pointer select-none items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
                 <input
                   type="checkbox"
                   checked={podcastClean}
                   disabled={isProcessing}
                   onChange={(e) => setPodcastClean(e.target.checked)}
-                  className="h-3.5 w-3.5 rounded border-slate-700 bg-slate-900 text-indigo-500 focus:ring-indigo-500"
+                  className="h-3.5 w-3.5 rounded border-slate-300 bg-white text-indigo-600 focus:ring-indigo-500 dark:border-slate-700 dark:bg-slate-900 dark:text-indigo-500"
                 />
-                Akıllı dinleme temizliği (URL, [1] referans, sayfa no gizle)
+                {t.smartCleanLabel}
               </label>
             </div>
 
-            {/* File Upload Bar / Loaded File Card */}
+            {/* File Dropzone or Loaded File Card */}
             {!docMeta ? (
               <div
                 onDragOver={(e) => {
@@ -1655,12 +1743,12 @@ export default function TtsStudio() {
                 }}
                 className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-dashed px-4 py-3.5 transition ${
                   isDragging
-                    ? "border-indigo-400 bg-indigo-500/10"
-                    : "border-slate-700 bg-slate-950/60 hover:border-indigo-500/60 hover:bg-slate-950"
+                    ? "border-indigo-500 bg-indigo-50 dark:border-indigo-400 dark:bg-indigo-500/10"
+                    : "border-slate-300 bg-slate-50/70 hover:border-indigo-400 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950/60 dark:hover:border-indigo-500/60 dark:hover:bg-slate-950"
                 }`}
               >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-indigo-500/15 text-indigo-400">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-400">
                     {isExtractingFile ? (
                       <Loader2 className="h-5 w-5 animate-spin" />
                     ) : (
@@ -1668,14 +1756,11 @@ export default function TtsStudio() {
                     )}
                   </div>
                   <div className="min-w-0">
-                    <p className="text-sm font-medium text-white">
-                      {isExtractingFile
-                        ? "Dosya okunuyor..."
-                        : "PDF veya TXT / MD dosyası yükle (isteğe bağlı)"}
+                    <p className="text-sm font-medium text-slate-900 dark:text-white">
+                      {isExtractingFile ? t.readingFile : t.uploadPromptTitle}
                     </p>
-                    <p className="text-xs text-slate-400">
-                      Dosya seçmek için dokunun veya aşağıdaki kutuya doğrudan
-                      metin yapıştırın
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {t.uploadPromptSub}
                     </p>
                   </div>
                 </div>
@@ -1690,20 +1775,20 @@ export default function TtsStudio() {
                 />
               </div>
             ) : (
-              <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-3.5">
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-950/80">
                 <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-indigo-500/15 text-indigo-400">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-400">
                       <FileText className="h-5 w-5" />
                     </div>
                     <div className="min-w-0">
-                      <p className="truncate text-sm font-semibold text-white">
+                      <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">
                         {docMeta.fileName}
                       </p>
-                      <p className="text-xs text-slate-400">
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
                         {docMeta.kind === "pdf" && docMeta.numPages
-                          ? `${docMeta.numPages} sayfa · `
-                          : "Metin dosyası · "}
+                          ? `${docMeta.numPages} ${t.pagesUnit} · `
+                          : `${t.textFileLabel} · `}
                         {formatBytes(docMeta.fileSize)}
                       </p>
                     </div>
@@ -1712,22 +1797,22 @@ export default function TtsStudio() {
                     type="button"
                     disabled={isProcessing || isExtractingFile}
                     onClick={clearUploadedFile}
-                    className="rounded-lg p-2 text-slate-400 transition hover:bg-slate-800 hover:text-rose-400"
-                    title="Dosyayı kaldır"
+                    className="rounded-lg p-2 text-slate-500 transition hover:bg-slate-200/70 hover:text-rose-600 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-rose-400"
+                    title={t.removeFileTitle}
                   >
                     <Trash2 className="h-4 w-4" />
                   </button>
                 </div>
 
-                {/* Auto-Split Chapter Selector for Large PDFs (>20 pages) */}
+                {/* Auto-Split Chapter Selector for Large PDFs */}
                 {pdfChapters.length > 1 && (
-                  <div className="mt-3 space-y-2 border-t border-slate-800/80 pt-3">
-                    <div className="flex flex-wrap items-center justify-between gap-1">
-                      <span className="text-xs font-medium text-indigo-300">
-                        Uzun PDF otomatik {pdfChapters.length} bölüme ayrıldı
-                        (her bölüm {PDF_PAGES_PER_CHAPTER} sayfa):
-                      </span>
-                    </div>
+                  <div className="mt-3 space-y-2 border-t border-slate-200 pt-3 dark:border-slate-800/80">
+                    <span className="block text-xs font-medium text-indigo-600 dark:text-indigo-300">
+                      {t.autoSplitPdfLabel(
+                        pdfChapters.length,
+                        PDF_PAGES_PER_CHAPTER
+                      )}
+                    </span>
                     <div className="flex flex-wrap gap-1.5">
                       {pdfChapters.map((ch) => {
                         const isActiveChapter =
@@ -1742,13 +1827,13 @@ export default function TtsStudio() {
                             }
                             className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
                               isActiveChapter
-                                ? "border-indigo-500 bg-indigo-500/20 text-white"
-                                : "border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                                ? "border-indigo-500 bg-indigo-600 text-white dark:bg-indigo-500/20 dark:text-white"
+                                : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:text-slate-200"
                             }`}
                           >
-                            Bölüm {ch.index + 1}{" "}
-                            <span className="text-[11px] opacity-75">
-                              (s. {ch.start}–{ch.end})
+                            {t.chapterBtn(ch.index + 1)}{" "}
+                            <span className="text-[11px] opacity-80">
+                              ({ch.start}–{ch.end})
                             </span>
                           </button>
                         );
@@ -1757,13 +1842,13 @@ export default function TtsStudio() {
                   </div>
                 )}
 
-                {/* Manual Page Range Selector (max 25 pages per run) */}
+                {/* Manual Page Range Selector */}
                 {docMeta.kind === "pdf" &&
                   docMeta.numPages &&
                   docMeta.numPages > 1 && (
-                    <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-3">
-                      <span className="text-xs text-slate-400">
-                        Özel aralık (maks. {MAX_MANUAL_PDF_PAGES} sayfa):
+                    <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3 dark:border-slate-800/80">
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        {t.customRangeLabel(MAX_MANUAL_PDF_PAGES)}
                       </span>
                       <input
                         type="number"
@@ -1779,9 +1864,9 @@ export default function TtsStudio() {
                             )
                           )
                         }
-                        className="w-16 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-center text-xs text-white focus:border-indigo-500 focus:outline-none"
+                        className="w-16 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-center text-xs text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white"
                       />
-                      <span className="text-xs text-slate-500">–</span>
+                      <span className="text-xs text-slate-400">–</span>
                       <input
                         type="number"
                         min={1}
@@ -1797,34 +1882,32 @@ export default function TtsStudio() {
                             )
                           )
                         }
-                        className="w-16 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-center text-xs text-white focus:border-indigo-500 focus:outline-none"
+                        className="w-16 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-center text-xs text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white"
                       />
                       <button
                         type="button"
                         disabled={isProcessing || isExtractingFile}
                         onClick={() => void handleReExtractRange()}
-                        className="rounded-lg bg-slate-800 px-3 py-1 text-xs font-medium text-indigo-300 transition hover:bg-slate-700 disabled:opacity-50"
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-indigo-600 transition hover:bg-slate-100 disabled:opacity-50 dark:border-transparent dark:bg-slate-800 dark:text-indigo-300 dark:hover:bg-slate-700"
                       >
-                        Aralığı Uygula
+                        {t.applyRangeBtn}
                       </button>
                     </div>
                   )}
 
                 {isExtractingFile && pdfProgress && (
-                  <div className="mt-3 text-xs text-indigo-300">
-                    Sayfa {pdfProgress.current} / {pdfProgress.total}{" "}
-                    çıkarılıyor...
+                  <div className="mt-3 text-xs text-indigo-600 dark:text-indigo-300">
+                    {t.extractingPages(pdfProgress.current, pdfProgress.total)}
                   </div>
                 )}
               </div>
             )}
 
-            {/* Auto-Split Parts Selector when pasted/extracted text > 28k chars */}
+            {/* Auto-Split Parts Selector for Long Pasted Text */}
             {textParts.length > 1 && (
-              <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/10 p-3 space-y-2">
-                <p className="text-xs font-medium text-indigo-200">
-                  Uzun metin performans ve kota koruması için{" "}
-                  {textParts.length} bölüme ayrıldı:
+              <div className="space-y-2 rounded-xl border border-indigo-500/30 bg-indigo-50/70 p-3 dark:bg-indigo-500/10">
+                <p className="text-xs font-medium text-indigo-800 dark:text-indigo-200">
+                  {t.autoSplitTextLabel(textParts.length)}
                 </p>
                 <div className="flex flex-wrap gap-1.5">
                   {textParts.map((part, idx) => (
@@ -1838,11 +1921,11 @@ export default function TtsStudio() {
                       }}
                       className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
                         activeTextPartIndex === idx
-                          ? "border-indigo-400 bg-indigo-500 text-white"
-                          : "border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-600"
+                          ? "border-indigo-500 bg-indigo-600 text-white dark:border-indigo-400 dark:bg-indigo-500"
+                          : "border-slate-300 bg-white text-slate-700 hover:border-slate-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-600"
                       }`}
                     >
-                      Metin Bölümü {idx + 1} / {textParts.length}
+                      {t.textPartBtn(idx + 1, textParts.length)}
                     </button>
                   ))}
                 </div>
@@ -1854,29 +1937,27 @@ export default function TtsStudio() {
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                 <label
                   htmlFor="source-text"
-                  className="text-xs font-medium text-slate-300"
+                  className="text-xs font-medium text-slate-600 dark:text-slate-300"
                 >
                   {docMeta
                     ? docMeta.kind === "pdf" &&
                       docMeta.numPages &&
                       docMeta.numPages > PDF_PAGES_PER_CHAPTER
-                      ? `Seçili Bölüm Metni (Sayfa ${startPage}–${endPage})`
-                      : "Dosyadan Çıkarılan Metin (düzenleyebilirsiniz)"
-                    : mode === "podcast-2host"
-                      ? "Kaynak Metin (İngilizce veya Türkçe olabilir)"
-                      : mode === "en-to-tr"
-                        ? "İngilizce Metin"
-                        : "Türkçe Metin"}
+                      ? t.selectedChapterTextLabel(startPage, endPage)
+                      : t.extractedFileTextLabel
+                    : mode === "direct-read"
+                      ? t.sourceTextDirectLabel(targetLangDisplayName)
+                      : t.sourceTextAnyLangLabel}
                 </label>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
                     disabled={isProcessing}
                     onClick={() => void handlePasteFromClipboard()}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:border-indigo-500/60 hover:text-white disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-100/80 px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:border-indigo-400 hover:text-slate-950 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:border-indigo-500/60 dark:hover:text-white"
                   >
-                    <ClipboardPaste className="h-3.5 w-3.5 text-indigo-400" />
-                    Panodan Yapıştır
+                    <ClipboardPaste className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                    {t.pasteBtn}
                   </button>
                   {sourceText.length > 0 && !isProcessing && (
                     <button
@@ -1891,9 +1972,9 @@ export default function TtsStudio() {
                           fileInputRef.current.value = "";
                         }
                       }}
-                      className="rounded-lg px-2 py-1 text-xs text-slate-400 transition hover:bg-slate-800 hover:text-rose-400"
+                      className="rounded-lg px-2 py-1 text-xs text-slate-500 transition hover:bg-slate-200/60 hover:text-rose-600 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-rose-400"
                     >
-                      Temizle
+                      {t.clearBtn}
                     </button>
                   )}
                 </div>
@@ -1914,37 +1995,40 @@ export default function TtsStudio() {
                 }}
                 placeholder={
                   mode === "podcast-2host"
-                    ? "Podcast konusu olacak İngilizce veya Türkçe makaleyi / notları buraya yapıştırın (veya yukarıdan PDF yükleyin)..."
-                    : mode === "en-to-tr"
-                      ? "İngilizce metni doğrudan buraya yazın / yapıştırın (veya yukarıdan PDF / TXT yükleyin)..."
-                      : "Türkçe metni doğrudan buraya yazın / yapıştırın (veya yukarıdan PDF / TXT yükleyin)..."
+                    ? t.placeholderPodcast
+                    : mode === "translate-read"
+                      ? t.placeholderTranslate
+                      : t.placeholderDirect
                 }
-                className="w-full rounded-xl border border-slate-800 bg-slate-950/90 p-3.5 text-sm leading-relaxed text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
+                className="w-full rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-sm leading-relaxed text-slate-900 placeholder-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none disabled:opacity-60 dark:border-slate-800 dark:bg-slate-950/90 dark:text-slate-100 dark:placeholder-slate-500 dark:focus:bg-slate-950"
               />
 
-              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                 <span>
-                  {sourceText.length.toLocaleString("tr-TR")} karakter
+                  {sourceText.length.toLocaleString(
+                    uiLang === "tr" ? "tr-TR" : "en-US"
+                  )}{" "}
+                  {t.charsLabel}
                   {mode !== "podcast-2host" &&
-                    ` · ${chunksPreview.length} parça`}
+                    ` · ${chunksPreview.length} ${t.chunksLabel}`}
                 </span>
-                <span>Tahmini süre: {estimatedDuration}</span>
+                <span>
+                  {t.estDurationLabel} {estimatedDuration}
+                </span>
               </div>
             </div>
           </section>
 
-          {/* Voice, Tone & Speed Settings */}
-          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:p-5 space-y-4">
+          {/* Section 3: Voice, Tone & Speed Settings */}
+          <section className="space-y-4 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-xs sm:p-5 dark:border-slate-800 dark:bg-slate-900/70 dark:shadow-none">
             <div className="flex flex-wrap items-center justify-between gap-1">
-              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 {mode === "podcast-2host"
-                  ? "3. Podcast Sunucuları (Kadın + Erkek Seçin)"
-                  : "3. Ses, Tonlama ve Hız"}
+                  ? t.section3TitlePodcast
+                  : t.section3TitleSingle}
               </label>
-              <span className="text-[11px] text-slate-400">
-                {aiVoicesDisabledReason
-                  ? `AI ses kotası doldu — Sınırsız sesler aktif`
-                  : "▶ ikonuna dokunarak sesi deneyin"}
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                {aiVoicesDisabled ? t.aiQuotaFallbackHint : t.previewHint}
               </span>
             </div>
 
@@ -1952,49 +2036,52 @@ export default function TtsStudio() {
             <div className="grid grid-cols-2 gap-2.5 sm:gap-3.5">
               {(["female", "male"] as const).map((genderGroup) => (
                 <div key={genderGroup} className="space-y-2">
-                  <span className="block text-xs font-medium text-slate-400">
+                  <span className="block text-xs font-medium text-slate-500 dark:text-slate-400">
                     {mode === "podcast-2host"
                       ? genderGroup === "female"
-                        ? "1. Sunucu · Kadın Sesi"
-                        : "2. Sunucu · Erkek Sesi"
+                        ? t.host1Female
+                        : t.host2Male
                       : genderGroup === "female"
-                        ? "Kadın Sesleri"
-                        : "Erkek Sesleri"}
+                        ? t.femaleVoicesCol
+                        : t.maleVoicesCol}
                   </span>
                   <div className="space-y-2">
-                    {VOICE_OPTIONS.filter(
+                    {VOICE_SLOTS.filter(
                       (opt) => opt.gender === genderGroup
                     ).map((opt) => {
                       const isLocked =
-                        opt.engine === "gemini" &&
-                        Boolean(aiVoicesDisabledReason);
+                        opt.engine === "gemini" && aiVoicesDisabled;
 
                       const isSelected =
                         mode === "podcast-2host"
                           ? genderGroup === "female"
-                            ? femaleHostVoice === opt.id
-                            : maleHostVoice === opt.id
-                          : singleVoice === opt.id;
+                            ? femaleHostSlot === opt.slot
+                            : maleHostSlot === opt.slot
+                          : singleVoiceSlot === opt.slot;
 
-                      const isLoadingPrev = loadingPreviewVoice === opt.id;
-                      const isPlayingPrev = previewingVoice === opt.id;
+                      const isLoadingPrev = loadingPreviewSlot === opt.slot;
+                      const isPlayingPrev = previewingSlot === opt.slot;
+                      const displayName = getVoiceDisplayName(
+                        opt.slot,
+                        audioLang
+                      );
 
                       const selectThisVoice = () => {
                         if (isProcessing || isLocked) return;
                         if (mode === "podcast-2host") {
                           if (genderGroup === "female") {
-                            setFemaleHostVoice(opt.id);
+                            setFemaleHostSlot(opt.slot);
                           } else {
-                            setMaleHostVoice(opt.id);
+                            setMaleHostSlot(opt.slot);
                           }
                         } else {
-                          setSingleVoice(opt.id);
+                          setSingleVoiceSlot(opt.slot);
                         }
                       };
 
                       return (
                         <div
-                          key={opt.id}
+                          key={opt.slot}
                           role="button"
                           tabIndex={isLocked ? -1 : 0}
                           onClick={selectThisVoice}
@@ -2004,47 +2091,49 @@ export default function TtsStudio() {
                               selectThisVoice();
                             }
                           }}
-                          className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2.5 sm:px-3.5 transition ${
+                          className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2.5 transition sm:px-3.5 ${
                             isLocked
-                              ? "cursor-not-allowed border-slate-800/70 bg-slate-950/30 text-slate-600 opacity-55"
+                              ? "cursor-not-allowed border-slate-200 bg-slate-100/60 text-slate-400 opacity-55 dark:border-slate-800/70 dark:bg-slate-950/30 dark:text-slate-600"
                               : isSelected
-                                ? "cursor-pointer border-indigo-500 bg-indigo-500/15 text-white shadow-sm shadow-indigo-500/10"
-                                : "cursor-pointer border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
+                                ? "cursor-pointer border-indigo-500 bg-indigo-50/90 text-slate-900 shadow-xs shadow-indigo-500/10 dark:bg-indigo-500/15 dark:text-white"
+                                : "cursor-pointer border-slate-200 bg-slate-50/70 text-slate-700 hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300 dark:hover:border-slate-700"
                           }`}
                         >
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="text-sm font-semibold">
-                                {opt.name}
+                                {displayName}
                               </span>
                               <span
                                 className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
                                   isLocked
-                                    ? "bg-amber-500/15 text-amber-300"
+                                    ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
                                     : opt.engine === "gemini"
-                                      ? "bg-emerald-500/20 text-emerald-300"
-                                      : "bg-slate-800 text-slate-400"
+                                      ? "bg-emerald-500/15 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+                                      : "bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
                                 }`}
                               >
-                                {isLocked ? "Kota Doldu" : opt.badge}
+                                {isLocked
+                                  ? t.badgeQuotaFull
+                                  : opt.engine === "gemini"
+                                    ? t.badgeAiHuman
+                                    : t.badgeUnlimited}
                               </span>
                             </div>
-                            <div className="truncate text-[11px] sm:text-xs text-slate-400">
-                              {opt.desc}
+                            <div className="truncate text-[11px] text-slate-500 sm:text-xs dark:text-slate-400">
+                              {t[opt.descKey]}
                             </div>
                           </div>
 
                           <button
                             type="button"
-                            disabled={
-                              isProcessing || isLoadingPrev || isLocked
-                            }
-                            onClick={(e) => void handleVoicePreview(e, opt.id)}
-                            title="Bu sesi önizle"
-                            className={`flex h-7 w-7 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-lg border transition ${
+                            disabled={isProcessing || isLoadingPrev || isLocked}
+                            onClick={(e) => void handleVoicePreview(e, opt.slot)}
+                            title={t.previewBtnTitle}
+                            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition sm:h-8 sm:w-8 ${
                               isPlayingPrev
-                                ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-300"
-                                : "border-slate-700 bg-slate-900 text-slate-300 hover:border-indigo-400 hover:text-white disabled:opacity-40"
+                                ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+                                : "border-slate-200 bg-white text-slate-600 hover:border-indigo-400 hover:text-indigo-600 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-indigo-400 dark:hover:text-white"
                             }`}
                           >
                             {isLoadingPrev ? (
@@ -2052,7 +2141,7 @@ export default function TtsStudio() {
                             ) : isPlayingPrev ? (
                               <Square className="h-3 w-3 fill-current" />
                             ) : (
-                              <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
+                              <Play className="ml-0.5 h-3.5 w-3.5 fill-current" />
                             )}
                           </button>
                         </div>
@@ -2065,34 +2154,32 @@ export default function TtsStudio() {
 
             {/* Tone & Speed Row */}
             <div className="grid grid-cols-1 gap-4 pt-1 sm:grid-cols-2">
-              {/* Tone */}
               <div className="space-y-2">
-                <span className="block text-xs text-slate-400">
-                  Okuma Tarzı / Ton
+                <span className="block text-xs text-slate-500 dark:text-slate-400">
+                  {t.toneLabel}
                 </span>
                 <div className="grid grid-cols-3 gap-1.5">
                   {TONE_OPTIONS.map((opt, idx) => (
                     <button
-                      key={opt.label}
+                      key={opt.key}
                       type="button"
                       disabled={isProcessing}
                       onClick={() => setToneIndex(idx)}
                       className={`rounded-xl border px-2 py-2 text-center text-xs font-semibold transition ${
                         toneIndex === idx
-                          ? "border-indigo-500 bg-indigo-500/20 text-white"
-                          : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                          ? "border-indigo-500 bg-indigo-50 text-indigo-950 dark:bg-indigo-500/20 dark:text-white"
+                          : "border-slate-200 bg-slate-50/70 text-slate-600 hover:border-slate-300 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:text-slate-200"
                       }`}
                     >
-                      {opt.label}
+                      {t[opt.key]}
                     </button>
                   ))}
                 </div>
               </div>
 
-              {/* Speed */}
               <div className="space-y-2">
-                <span className="block text-xs text-slate-400">
-                  Konuşma Hızı
+                <span className="block text-xs text-slate-500 dark:text-slate-400">
+                  {t.speedLabel}
                 </span>
                 <div className="grid grid-cols-5 gap-1.5">
                   {SPEED_OPTIONS.map((opt, idx) => (
@@ -2103,8 +2190,8 @@ export default function TtsStudio() {
                       onClick={() => setSpeedIndex(idx)}
                       className={`rounded-xl border py-2 text-center text-xs font-semibold transition ${
                         speedIndex === idx
-                          ? "border-indigo-500 bg-indigo-500/20 text-white"
-                          : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                          ? "border-indigo-500 bg-indigo-50 text-indigo-950 dark:bg-indigo-500/20 dark:text-white"
+                          : "border-slate-200 bg-slate-50/70 text-slate-600 hover:border-slate-300 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:text-slate-200"
                       }`}
                     >
                       {opt.label}
@@ -2117,8 +2204,8 @@ export default function TtsStudio() {
 
           {/* Error Banner */}
           {errorMessage && (
-            <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-sm text-rose-200">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+            <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-sm text-rose-800 dark:text-rose-200">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
               <span>{errorMessage}</span>
             </div>
           )}
@@ -2130,31 +2217,31 @@ export default function TtsStudio() {
                 type="button"
                 disabled={isExtractingFile || !sourceText.trim()}
                 onClick={() => void handleGenerate()}
-                className="flex w-full items-center justify-center gap-2 rounded-2xl bg-indigo-600 px-6 py-4 text-base font-semibold text-white shadow-lg shadow-indigo-600/20 transition hover:bg-indigo-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 disabled:shadow-none"
+                className="flex w-full items-center justify-center gap-2 rounded-2xl bg-indigo-600 px-6 py-4 text-base font-semibold text-white shadow-lg shadow-indigo-600/20 transition hover:bg-indigo-500 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400 disabled:shadow-none dark:disabled:bg-slate-800 dark:disabled:text-slate-500"
               >
                 <Sparkles className="h-5 w-5" />
                 {mode === "podcast-2host"
-                  ? "2 Kişilik Podcast MP3 Oluştur"
-                  : mode === "en-to-tr"
-                    ? "Türkçeye Çevir ve MP3 Oluştur"
-                    : "Türkçe MP3 Oluştur"}
+                  ? t.generatePodcastBtn(targetLangDisplayName)
+                  : mode === "translate-read"
+                    ? t.generateTranslateBtn(targetLangDisplayName)
+                    : t.generateDirectBtn(targetLangDisplayName)}
               </button>
             ) : (
-              <div className="rounded-2xl border border-indigo-500/30 bg-slate-900 p-4">
+              <div className="rounded-2xl border border-indigo-500/30 bg-white p-4 shadow-xs dark:bg-slate-900 dark:shadow-none">
                 <div className="mb-2 flex items-center justify-between gap-2 text-sm">
-                  <span className="flex items-center gap-2 font-medium text-indigo-300">
+                  <span className="flex items-center gap-2 font-medium text-indigo-700 dark:text-indigo-300">
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    {processStatus || "Hazırlanıyor..."}
+                    {processStatus || t.preparing}
                   </span>
                   {totalChunks > 0 && (
-                    <span className="font-mono text-xs text-slate-400">
+                    <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
                       %{progressPercent} ({completedChunks}/{totalChunks})
                     </span>
                   )}
                 </div>
-                <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                   <div
-                    className={`h-full rounded-full bg-indigo-500 transition-all duration-300 ${
+                    className={`h-full rounded-full bg-indigo-600 transition-all duration-300 dark:bg-indigo-500 ${
                       totalChunks === 0 ? "w-1/4 animate-pulse" : ""
                     }`}
                     style={
@@ -2168,10 +2255,10 @@ export default function TtsStudio() {
                   <button
                     type="button"
                     onClick={handleCancel}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-rose-500/50 hover:text-rose-300"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:border-rose-500/50 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:text-rose-300"
                   >
                     <Square className="h-3 w-3 fill-current" />
-                    Durdur
+                    {t.stopBtn}
                   </button>
                 </div>
               </div>
@@ -2180,27 +2267,27 @@ export default function TtsStudio() {
 
           {/* Audio Player & Download Card */}
           {audioUrl && (
-            <section className="rounded-2xl border border-emerald-500/30 bg-emerald-950/20 p-4 sm:p-5">
+            <section className="rounded-2xl border border-emerald-500/35 bg-emerald-50/70 p-4 sm:p-5 dark:border-emerald-500/30 dark:bg-emerald-950/20">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-base font-semibold text-emerald-300">
+                  <h2 className="text-base font-semibold text-emerald-800 dark:text-emerald-300">
                     {isPartialAudio
-                      ? "Kısmi MP3 Hazır"
+                      ? t.partialReady
                       : episodeTitle
-                        ? `Podcast Hazır: ${episodeTitle}`
-                        : "MP3 Dosyanız Hazır (96 kbps HD)"}
+                        ? `${t.podcastReadyPrefix} ${episodeTitle}`
+                        : t.mp3Ready}
                   </h2>
-                  <p className="text-xs text-slate-400">
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
                     {audioFileName} · {formatBytes(audioSize)}
                   </p>
                 </div>
                 <a
                   href={audioUrl}
                   download={audioFileName}
-                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 shadow-md shadow-emerald-500/20 transition hover:bg-emerald-400 active:scale-[0.99]"
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-md shadow-emerald-600/20 transition hover:bg-emerald-500 active:scale-[0.99] dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
                 >
                   <Download className="h-4 w-4" />
-                  MP3 İndir
+                  {t.downloadMp3Btn}
                 </a>
               </div>
 
@@ -2212,35 +2299,35 @@ export default function TtsStudio() {
               />
 
               {(podcastTurnsOutput.length > 0 || translatedOutput) && (
-                <div className="mt-4 border-t border-slate-800/80 pt-3">
+                <div className="mt-4 border-t border-emerald-500/20 pt-3 dark:border-slate-800/80">
                   <div className="flex items-center justify-between">
                     <button
                       type="button"
                       onClick={() => setShowTranscript((v) => !v)}
-                      className="text-xs font-medium text-indigo-300 hover:text-indigo-200"
+                      className="text-xs font-medium text-indigo-700 hover:text-indigo-600 dark:text-indigo-300 dark:hover:text-indigo-200"
                     >
                       {showTranscript
                         ? podcastTurnsOutput.length > 0
-                          ? "Podcast diyalog metnini gizle"
-                          : "Çevrilen Türkçe metni gizle"
+                          ? t.hidePodcastScript
+                          : t.hideTranslatedText
                         : podcastTurnsOutput.length > 0
-                          ? "Podcast diyalog metnini göster"
-                          : "Çevrilen Türkçe metni göster"}
+                          ? t.showPodcastScript
+                          : t.showTranslatedText}
                     </button>
                     <button
                       type="button"
                       onClick={() => void handleCopyTranscript()}
-                      className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-white"
+                      className="inline-flex items-center gap-1 text-xs text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
                     >
                       {copied ? (
                         <>
-                          <Check className="h-3.5 w-3.5 text-emerald-400" />
-                          Kopyalandı
+                          <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                          {t.copiedBtn}
                         </>
                       ) : (
                         <>
                           <Copy className="h-3.5 w-3.5" />
-                          Metni Kopyala
+                          {t.copyTextBtn}
                         </>
                       )}
                     </button>
@@ -2248,24 +2335,26 @@ export default function TtsStudio() {
 
                   {showTranscript &&
                     (podcastTurnsOutput.length > 0 ? (
-                      <div className="mt-2 max-h-72 space-y-2.5 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/80 p-3 text-xs leading-relaxed">
+                      <div className="mt-2 max-h-72 space-y-2.5 overflow-y-auto rounded-xl border border-slate-200 bg-white/90 p-3 text-xs leading-relaxed dark:border-slate-800 dark:bg-slate-950/80">
                         {podcastTurnsOutput.map((turn, idx) => (
                           <div key={idx} className="space-y-0.5">
                             <span
                               className={`font-semibold ${
                                 turn.speaker === "female"
-                                  ? "text-indigo-300"
-                                  : "text-emerald-300"
+                                  ? "text-indigo-600 dark:text-indigo-300"
+                                  : "text-emerald-700 dark:text-emerald-300"
                               }`}
                             >
                               {turn.speakerName}:
                             </span>{" "}
-                            <span className="text-slate-200">{turn.text}</span>
+                            <span className="text-slate-800 dark:text-slate-200">
+                              {turn.text}
+                            </span>
                           </div>
                         ))}
                       </div>
                     ) : (
-                      <div className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap rounded-xl border border-slate-800 bg-slate-950/80 p-3 text-xs leading-relaxed text-slate-300">
+                      <div className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap rounded-xl border border-slate-200 bg-white/90 p-3 text-xs leading-relaxed text-slate-700 dark:border-slate-800 dark:bg-slate-950/80 dark:text-slate-300">
                         {translatedOutput}
                       </div>
                     ))}
@@ -2276,8 +2365,7 @@ export default function TtsStudio() {
         </main>
 
         <footer className="mt-8 text-center text-xs text-slate-500">
-          Metin &amp; PDF ayrıştırma ve MP3 birleştirme doğrudan cihazınızda
-          yapılır.
+          {t.footerNote}
         </footer>
       </div>
     </div>

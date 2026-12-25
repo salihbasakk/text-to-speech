@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { AUDIO_LANGUAGES, type AudioLang } from "@/lib/i18n";
 
 export const maxDuration = 60;
 
@@ -26,6 +27,7 @@ const PRIMARY_GEMINI_MODELS = [
   "gemini-3.6-flash",
 ] as const;
 
+const ALLOWED_LANGS = new Set<AudioLang>(["tr", "en", "de", "fr", "es"]);
 const MAX_SOURCE_CHARS = 45_000;
 
 let serverDailyQuotaBlockedUntil = 0;
@@ -56,55 +58,57 @@ function getTurnTargetInstruction(
   totalParts: number
 ): string {
   if (length === "short") {
-    return "Toplam 12 ila 14 konuşma turu (turn) üret. Konunun en çarpıcı özünü yaklaşık 3-4 dakikalık akıcı bir sohbetle anlat.";
+    return "Produce 12 to 14 dialogue turns total (~3-4 minutes of engaging conversation covering the core insights).";
   }
   if (length === "standard") {
-    return "Toplam 20 ila 26 konuşma turu (turn) üret. Konunun tüm ana başlıklarını, önemli detaylarını ve örneklerini yaklaşık 7-9 dakikalık doyurucu bir sohbetle ele al.";
+    return "Produce 20 to 26 dialogue turns total (~7-9 minutes covering all main points, key details, and concrete examples).";
   }
   if (totalParts > 1) {
-    return `Bu bölüm ${totalParts} parçalık detaylı podcastin ${partIndex + 1}. parçasıdır. Bu parça için 18 ila 22 konuşma turu (turn) üret ve sana verilen metin bölümünü hiçbir önemli detayı atlamadan derinlemesine konuş.`;
+    return `This is part ${partIndex + 1} of a ${totalParts}-part deep-dive episode. Produce 18 to 22 dialogue turns thoroughly unpacking every important detail in this section.`;
   }
-  return "Toplam 28 ila 32 konuşma turu (turn) üret. Metindeki tüm önemli kavramları, örnekleri ve çıkarımları detaylıca konuş.";
+  return "Produce 28 to 32 dialogue turns thoroughly exploring all key concepts, examples, and takeaways.";
 }
 
 function getPartFlowInstruction(partIndex: number, totalParts: number): string {
   if (totalParts <= 1) {
-    return "Doğal ve sıcak bir podcast girişiyle başlayın, konuyu akıcı şekilde işleyin ve sonunda kısa, akılda kalıcı bir kapanışla dinleyicilere veda edin.";
+    return "Open with a warm, natural podcast intro, explore the topic smoothly, and finish with a memorable sign-off.";
   }
   if (partIndex === 0) {
-    return "Bu, bölümün İLK kısmıdır: Dinleyicileri sıcak bir şekilde karşılayıp konuyu tanıtın, verilen metni detaylıca konuşun ama sonunda VEDA ETMEYİN (sohbet bir sonraki kısımda kesintisiz devam edecek).";
+    return "This is PART 1: Welcome listeners warmly, introduce the topic, dive deep into this section, and DO NOT say goodbye at the end (the conversation continues seamlessly into the next part).";
   }
   if (partIndex < totalParts - 1) {
-    return "Bu, bölümün ORTA kısmıdır: Tekrar 'Merhaba/Hoş geldiniz' demeden doğrudan sohbetin akışından devam edin ve sonunda veda etmeyin.";
+    return "This is a MIDDLE PART: Do NOT re-introduce the show; continue naturally mid-conversation and do NOT say goodbye at the end.";
   }
-  return "Bu, bölümün SON kısmıdır: Tekrar 'Hoş geldiniz' demeden doğrudan devam edin, bu son bölümü konuşun ve en sonda tüm bölümün ana fikrini toparlayıp dinleyicilere sıcak bir podcast kapanışıyla veda edin.";
+  return "This is the FINAL PART: Continue seamlessly without re-introducing, discuss this final section, synthesize the overall takeaway, and close with a warm podcast sign-off.";
 }
 
 function buildSystemPrompt(
+  targetLang: AudioLang,
   femaleName: string,
   maleName: string,
   length: PodcastLength,
   partIndex: number,
   totalParts: number
 ): string {
-  return `Sen Türkiye'nin en çok dinlenen, NotebookLM (Audio Overview) kalitesinde Türkçe bilgi-sohbet podcastinin baş yapımcısısın.
-Görevin: Kullanıcının verdiği kaynak metni (İngilizce veya Türkçe olabilir) iki sunucunun karşılıklı konuştuğu, son derece doğal, akıcı ve bilgilendirici bir TÜRKÇE podcast diyaloğuna dönüştürmektir.
+  const langCfg = AUDIO_LANGUAGES[targetLang] ?? AUDIO_LANGUAGES.tr;
 
-SUNUCULAR:
-- "female" (${femaleName}): Meraklı, konuyu çerçeveleyen, yerinde sorular soran, günlük hayattan benzetmeler kuran ve sohbeti yönlendiren sunucu.
-- "male" (${maleName}): Konunun derinliklerini, arka plan mantığını, çarpıcı verilerini ve neden-sonuç ilişkilerini samimi ve anlaşılır şekilde açan sunucu.
+  return `You are the executive producer of a top-rated NotebookLM-style conversational knowledge podcast.
+Your task: Transform the user's source material (regardless of what language the source is written in) into a deeply engaging, natural two-host podcast dialogue in **${langCfg.nativeLabel} (${langCfg.locale})**.
 
-ÇOK ÖNEMLİ KURALLAR:
-1. DİL: Kaynak metin hangi dilde olursa olsun diyalog %100 DOĞAL, AKICI İSTANBUL TÜRKÇESİ olmalıdır. Asla "çeviri kokan" devrik veya kitabi cümleler kurma; iki zeki arkadaş mikrofonda gerçekten sohbet ediyormuş gibi yaz.
-2. SESLENDİRME (TTS) UYUMU: Yazdığın metin doğrudan seslendirme motoruna gidecek. Bu yüzden:
-   - ASLA parantez içi sahne/duygu notu yazma (Örn: "(güler)", "[müzik]", "*iç çeker*" YASAK).
-   - ASLA markdown işareti (**kalın**, *italik*, #, - madde imi) veya emoji kullanma.
-   - "Hahaha" gibi yapay gülme efektleri yazma. Bunun yerine "Gerçekten çok ilginç.", "Dur bir saniye, bu kısım çok kritik.", "Kesinlikle öyle!", "Açıkçası bunu ilk okuduğumda ben de şaşırdım." gibi doğal sözlü tepkiler kullan.
-   - Sembolleri ve kısaltmaları Türkçe okunuşuna uygun doğal kelimelerle yaz (ör. "%25" yerine "yüzde yirmi beş", "vb." yerine "ve benzeri").
-3. DİYALOG RİTMİ: Sunucular sırayla konuşsun. Her bir konuşma turu 2 ila 5 cümle arasında olsun; kimse uzun sıkıcı monolog yapmasın. Birbirlerinin sözünü doğal şekilde tamamlasınlar ve tüm sohbet boyunca birbirlerine yalnızca 2-3 kez doğal biçimde isimleriyle (${femaleName}, ${maleName}) hitap etsinler.
-4. İÇERİK SADAKATİ: Kaynak metindeki önemli kavramları, sayıları, argümanları ve örnekleri uydurma eklemeden ama sıkıcı akademik jargonu sadeleştirerek dinleyiciye aktar.
-5. UZUNLUK: ${getTurnTargetInstruction(length, partIndex, totalParts)}
-6. AKIŞ: ${getPartFlowInstruction(partIndex, totalParts)}`;
+HOSTS:
+- "female" (${femaleName}): Curious, frames the big picture, asks sharp questions, connects ideas to relatable everyday analogies, and guides the flow.
+- "male" (${maleName}): Unpacks the underlying mechanics, surprising data points, cause-and-effect relationships, and practical takeaways in a warm, clear style.
+
+STRICT RULES:
+1. TARGET LANGUAGE (${langCfg.nativeLabel}): ${langCfg.podcastLanguageInstruction} Both "episodeTitle" and every single "text" turn MUST be written 100% in ${langCfg.nativeLabel}.
+2. TTS-READY CLEAN SCRIPT: Your output goes directly into a neural speech synthesizer:
+   - NEVER include stage directions, brackets, or sound notes like "(laughs)", "[music]", "*sighs*".
+   - NEVER use markdown (**bold**, *italic*, #, bullet lists) or emojis.
+   - Avoid fake written laughter like "Hahaha". Express enthusiasm or surprise using natural spoken phrases in ${langCfg.nativeLabel}.
+3. CONVERSATIONAL RHYTHM: Alternate speakers naturally. Keep each turn between 2 and 5 sentences so nobody monologues. Only address each other by name (${femaleName}, ${maleName}) 2 or 3 times across the entire episode so it feels authentic.
+4. CONTENT FIDELITY: Faithfully convey the key facts, numbers, arguments, and examples from the source text without inventing facts, while translating dry academic jargon into clear spoken language.
+5. LENGTH: ${getTurnTargetInstruction(length, partIndex, totalParts)}
+6. EPISODE FLOW: ${getPartFlowInstruction(partIndex, totalParts)}`;
 }
 
 async function discoverAvailableFlashModels(apiKey: string): Promise<string[]> {
@@ -154,9 +158,11 @@ async function callGeminiModel(
   apiKey: string,
   systemPrompt: string,
   sourceText: string,
+  targetLang: AudioLang,
   includeThinkingLevel = true
 ): Promise<PodcastScriptResponse> {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const langCfg = AUDIO_LANGUAGES[targetLang] ?? AUDIO_LANGUAGES.tr;
 
   const generationConfig: Record<string, unknown> = {
     responseMimeType: "application/json",
@@ -165,7 +171,7 @@ async function callGeminiModel(
       properties: {
         episodeTitle: {
           type: "STRING",
-          description: "Bölüm için kısa, ilgi çekici Türkçe podcast başlığı",
+          description: `Short, catchy podcast episode title in ${langCfg.nativeLabel}`,
         },
         turns: {
           type: "ARRAY",
@@ -178,8 +184,7 @@ async function callGeminiModel(
               },
               text: {
                 type: "STRING",
-                description:
-                  "Sunucunun söyleyeceği saf Türkçe konuşma metni (markdown veya parantez içi not olmadan)",
+                description: `Pure spoken ${langCfg.nativeLabel} dialogue line (no markdown, no stage directions)`,
               },
             },
             required: ["speaker", "text"],
@@ -212,7 +217,7 @@ async function callGeminiModel(
           role: "user",
           parts: [
             {
-              text: `Aşağıdaki kaynak içeriği yukarıdaki kurallara göre iki kişilik Türkçe podcast diyaloğuna dönüştür:\n\n---\n${sourceText}\n---`,
+              text: `Convert the following source content into a two-host ${langCfg.nativeLabel} podcast dialogue:\n\n---\n${sourceText}\n---`,
             },
           ],
         },
@@ -235,11 +240,18 @@ async function callGeminiModel(
     }
 
     if (status === 400 && includeThinkingLevel && /thinking/i.test(errText)) {
-      return callGeminiModel(model, apiKey, systemPrompt, sourceText, false);
+      return callGeminiModel(
+        model,
+        apiKey,
+        systemPrompt,
+        sourceText,
+        targetLang,
+        false
+      );
     }
 
     throw Object.assign(
-      new Error(`Gemini API hatası (HTTP ${status}): ${errText.slice(0, 220)}`),
+      new Error(`Gemini API (HTTP ${status}): ${errText.slice(0, 220)}`),
       { status, rawBody: errText }
     );
   }
@@ -259,12 +271,12 @@ async function callGeminiModel(
     .trim();
 
   if (!rawJson) {
-    throw new Error("Yapay zekâdan boş podcast senaryosu döndü.");
+    throw new Error("Empty podcast script returned by AI.");
   }
 
   const parsed = JSON.parse(rawJson) as PodcastScriptResponse;
   if (!Array.isArray(parsed.turns) || parsed.turns.length === 0) {
-    throw new Error("Podcast diyalog satırları oluşturulamadı.");
+    throw new Error("Podcast dialogue turns could not be generated.");
   }
 
   const cleanedTurns: PodcastTurn[] = parsed.turns
@@ -272,7 +284,7 @@ async function callGeminiModel(
       speaker: (t.speaker === "male" ? "male" : "female") as "female" | "male",
       text: String(t.text ?? "")
         .replace(/\*+/g, "")
-        .replace(/\([^)]*güler[^)]*\)/gi, "")
+        .replace(/\([^)]*(güler|laugh|sigh)[^)]*\)/gi, "")
         .replace(/\[[^\]]*\]/g, "")
         .replace(/\s+/g, " ")
         .trim(),
@@ -280,11 +292,11 @@ async function callGeminiModel(
     .filter((t) => t.text.length > 1);
 
   if (cleanedTurns.length === 0) {
-    throw new Error("Geçerli diyalog satırı üretilemedi.");
+    throw new Error("No valid dialogue lines produced.");
   }
 
   return {
-    episodeTitle: String(parsed.episodeTitle || "Podcast Bölümü").trim(),
+    episodeTitle: String(parsed.episodeTitle || "Podcast").trim(),
     turns: cleanedTurns,
   };
 }
@@ -296,7 +308,7 @@ export async function GET() {
       {
         available: false,
         code: "NO_API_KEY" satisfies PodcastErrorCode,
-        reason: "GEMINI_API_KEY tanımlı değil",
+        reason: "GEMINI_API_KEY not configured",
       },
       { headers: { "Cache-Control": "no-store" } }
     );
@@ -308,7 +320,7 @@ export async function GET() {
         available: false,
         code: "QUOTA_EXCEEDED" satisfies PodcastErrorCode,
         blockedUntil: serverDailyQuotaBlockedUntil,
-        reason: "Günlük ücretsiz kullanım limiti doldu",
+        reason: "Daily free quota exhausted",
       },
       { headers: { "Cache-Control": "no-store" } }
     );
@@ -324,6 +336,7 @@ export async function POST(request: Request) {
   try {
     const body = (await request.json()) as {
       text?: unknown;
+      targetLang?: unknown;
       femaleName?: unknown;
       maleName?: unknown;
       length?: unknown;
@@ -337,8 +350,7 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           code: "NO_API_KEY" satisfies PodcastErrorCode,
-          error:
-            "Sunucuda GEMINI_API_KEY tanımlı değil; Podcast modu kapatıldı.",
+          error: "GEMINI_API_KEY not set on server.",
         },
         { status: 503 }
       );
@@ -346,7 +358,7 @@ export async function POST(request: Request) {
 
     if (typeof body.text !== "string" || !body.text.trim()) {
       return NextResponse.json(
-        { error: "Podcast oluşturulacak metin boş olamaz." },
+        { error: "Source text cannot be empty." },
         { status: 400 }
       );
     }
@@ -355,21 +367,29 @@ export async function POST(request: Request) {
     if (trimmedInput.length > MAX_SOURCE_CHARS) {
       return NextResponse.json(
         {
-          error: `Tek seferde en fazla ${MAX_SOURCE_CHARS.toLocaleString("tr-TR")} karakter (~25 sayfa) işlenebilir. Lütfen üstteki Bölüm seçiciden parça parça oluşturun.`,
+          error: `Maximum ${MAX_SOURCE_CHARS.toLocaleString()} characters (~25 pages) per chapter. Please generate chapter by chapter.`,
         },
         { status: 400 }
       );
     }
 
+    const targetLang: AudioLang =
+      typeof body.targetLang === "string" &&
+      ALLOWED_LANGS.has(body.targetLang as AudioLang)
+        ? (body.targetLang as AudioLang)
+        : "tr";
+
+    const langCfg = AUDIO_LANGUAGES[targetLang];
+
     const femaleName =
       typeof body.femaleName === "string" && body.femaleName.trim()
         ? body.femaleName.trim().slice(0, 24)
-        : "Zeynep";
+        : langCfg.geminiPersonaNames.Aoede;
 
     const maleName =
       typeof body.maleName === "string" && body.maleName.trim()
         ? body.maleName.trim().slice(0, 24)
-        : "Mert";
+        : langCfg.geminiPersonaNames.Charon;
 
     const length: PodcastLength =
       body.length === "short" ||
@@ -397,6 +417,7 @@ export async function POST(request: Request) {
     const isRetryAfterWait = body.isRetryAfterWait === true;
 
     const systemPrompt = buildSystemPrompt(
+      targetLang,
       femaleName,
       maleName,
       length,
@@ -425,7 +446,8 @@ export async function POST(request: Request) {
               model,
               apiKey,
               systemPrompt,
-              trimmedInput
+              trimmedInput,
+              targetLang
             );
             serverDailyQuotaBlockedUntil = 0;
             allReturned404 = false;
@@ -489,7 +511,7 @@ export async function POST(request: Request) {
             {
               code: "INVALID_API_KEY" satisfies PodcastErrorCode,
               error:
-                err instanceof Error ? err.message : "Geçersiz API anahtarı.",
+                err instanceof Error ? err.message : "Invalid GEMINI_API_KEY.",
             },
             { status: 400 }
           );
@@ -499,20 +521,17 @@ export async function POST(request: Request) {
     }
 
     if (sawRateLimit) {
-      // First time hitting rate limit without explicit PerDay -> tell client to wait ~25s and retry!
       if (!sawExplicitDailyQuota && !isRetryAfterWait) {
         return NextResponse.json(
           {
             code: "RATE_LIMITED_RPM" satisfies PodcastErrorCode,
             retryAfterSeconds: 26,
-            error:
-              "Dakikalık ücretsiz istek hız sınırına ulaşıldı; kısa süre beklenip devam edilecek.",
+            error: "Per-minute free rate limit reached; retrying automatically.",
           },
           { status: 429 }
         );
       }
 
-      // Still rate-limited even after waiting (or explicit PerDay) -> daily quota exhausted
       const blockedUntil = Date.now() + 4 * 60 * 60 * 1000;
       serverDailyQuotaBlockedUntil = blockedUntil;
 
@@ -522,18 +541,18 @@ export async function POST(request: Request) {
           isDailyQuota: true,
           blockedUntil,
           error:
-            "Günlük ücretsiz Gemini podcast kotası doldu. Podcast seçeneği geçici olarak kapatıldı; Birebir Seslendirme modunu sınırsız kullanabilirsiniz.",
+            "Daily free Gemini podcast quota reached. Switched to Unlimited Verbatim mode.",
         },
         { status: 429 }
       );
     }
 
-    throw lastError ?? new Error("Podcast senaryosu üretilemedi.");
+    throw lastError ?? new Error("Podcast script could not be generated.");
   } catch (error) {
     const message =
       error instanceof Error
         ? error.message
-        : "Podcast oluşturulurken beklenmeyen bir hata oluştu.";
+        : "Unexpected error while generating podcast.";
     return NextResponse.json(
       {
         code: "GENERATION_FAILED" satisfies PodcastErrorCode,

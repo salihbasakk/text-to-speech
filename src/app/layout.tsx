@@ -13,24 +13,24 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Sesli Okuyucu — PDF & Metin → Türkçe MP3",
+  title: "Sesli Okuyucu & Podcast — PDF / Text to MP3",
   description:
-    "İngilizce PDF veya metinleri Türkçeye çevirip seslendirin veya Türkçe metni doğrudan MP3 olarak indirin.",
+    "PDF veya metinleri çok dilli 2 kişilik doğal podcast'e dönüştürün veya doğrudan MP3 olarak indirin.",
 };
 
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  themeColor: "#020617",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html
       lang="tr"
-      className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
+      suppressHydrationWarning
+      className={`${geistSans.variable} ${geistMono.variable} dark h-full antialiased`}
     >
-      <body className="min-h-full bg-slate-950 font-sans text-slate-100">
+      <body className="min-h-full bg-slate-50 font-sans text-slate-900 transition-colors duration-200 dark:bg-slate-950 dark:text-slate-100">
         {children}
       </body>
     </html>

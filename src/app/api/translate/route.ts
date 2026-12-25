@@ -2,7 +2,8 @@ import { NextResponse } from "next/server";
 
 export const maxDuration = 60;
 
-const ALLOWED_SOURCE_LANGS = new Set(["en", "auto"]);
+const ALLOWED_SOURCE_LANGS = new Set(["auto", "en", "tr", "de", "fr", "es"]);
+const ALLOWED_TARGET_LANGS = new Set(["tr", "en", "de", "fr", "es"]);
 const MAX_CHUNK_LENGTH = 5000;
 
 async function translateWithGoogle(
@@ -52,6 +53,7 @@ export async function POST(request: Request) {
     const body = (await request.json()) as {
       text?: unknown;
       sourceLang?: unknown;
+      targetLang?: unknown;
     };
 
     if (typeof body.text !== "string" || !body.text.trim()) {
@@ -75,14 +77,20 @@ export async function POST(request: Request) {
       typeof body.sourceLang === "string" &&
       ALLOWED_SOURCE_LANGS.has(body.sourceLang)
         ? body.sourceLang
-        : "en";
+        : "auto";
+
+    const targetLang =
+      typeof body.targetLang === "string" &&
+      ALLOWED_TARGET_LANGS.has(body.targetLang)
+        ? body.targetLang
+        : "tr";
 
     let translatedText = "";
     let lastError: unknown = null;
 
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        translatedText = await translateWithGoogle(text, sourceLang, "tr");
+        translatedText = await translateWithGoogle(text, sourceLang, targetLang);
         lastError = null;
         break;
       } catch (err) {

@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { GoogleGenAI, type Part } from "@google/genai";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 import { encodeGeminiAudioToMp3 } from "@/lib/pcm-to-mp3";
+import { AUDIO_LANGUAGES, type AudioLang } from "@/lib/i18n";
 
 export const maxDuration = 60;
 
@@ -21,7 +22,28 @@ const GEMINI_VOICES = new Set([
   "Orus",
 ]);
 
-const EDGE_VOICES = new Set(["tr-TR-EmelNeural", "tr-TR-AhmetNeural"]);
+const ALLOWED_AUDIO_LANGS = new Set<AudioLang>(["tr", "en", "de", "fr", "es"]);
+
+const EDGE_VOICES = new Set([
+  "tr-TR-EmelNeural",
+  "tr-TR-AhmetNeural",
+  "en-US-AriaNeural",
+  "en-US-GuyNeural",
+  "de-DE-TanjaNeural",
+  "de-DE-ChristophNeural",
+  "fr-FR-YvetteNeural",
+  "fr-FR-YvesNeural",
+  "es-ES-ElviraNeural",
+  "es-ES-AlvaroNeural",
+]);
+
+const AMPERSAND_WORD: Record<AudioLang, string> = {
+  tr: " ve ",
+  en: " and ",
+  de: " und ",
+  fr: " et ",
+  es: " y ",
+};
 
 const PRIMARY_GEMINI_TTS_MODELS = [
   "gemini-3.8-flash-lite-tts",
@@ -55,20 +77,23 @@ function isDailyQuotaExhausted(text?: string): boolean {
   return /PerDay|GenerateRequestsPerDay|daily/i.test(text ?? "");
 }
 
-function sanitizeForEdgeTts(input: string): string {
+function sanitizeForEdgeTts(input: string, audioLang: AudioLang): string {
   return input
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, " ")
-    .replace(/&/g, " ve ")
+    .replace(/&/g, AMPERSAND_WORD[audioLang] ?? " ")
     .replace(/[<>]/g, " ")
     .replace(/\n{2,}/g, " ... ")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-function buildGeminiStylePrompt(tone?: string, rate?: string): string {
-  const parts: string[] = [
-    "natural, fluent native Istanbul Turkish pronunciation with zero foreign accent, warm human breathing and natural conversational intonation",
-  ];
+function buildGeminiStylePrompt(
+  audioLang: AudioLang,
+  tone?: string,
+  rate?: string
+): string {
+  const langCfg = AUDIO_LANGUAGES[audioLang] ?? AUDIO_LANGUAGES.tr;
+  const parts: string[] = [langCfg.ttsAccentPrompt];
 
   if (tone === "warm") {
     parts.push("warm, intimate podcast host tone");
@@ -145,7 +170,7 @@ async function synthesizeEdgeChunk(
 
     const buffer = Buffer.concat(chunks);
     if (buffer.length === 0) {
-      throw new Error("Ses akışı boş döndü.");
+      throw new Error("Empty audio stream returned.");
     }
     return buffer;
   } finally {
@@ -158,6 +183,7 @@ async function callGeminiSingleTts(
   model: string,
   text: string,
   voiceName: string,
+  locale: string,
   stylePrompt: string,
   useSpeechMetadata = true
 ): Promise<Buffer> {
@@ -179,7 +205,7 @@ async function callGeminiSingleTts(
       config: {
         responseModalities: ["AUDIO"],
         speechConfig: {
-          languageCode: "tr-TR",
+          languageCode: locale,
           voiceConfig: {
             prebuiltVoiceConfig: {
               voiceName,
@@ -193,7 +219,7 @@ async function callGeminiSingleTts(
       (p) => p.inlineData?.data
     );
     if (!audioPart?.inlineData?.data) {
-      throw new Error("Gemini TTS ses verisi döndürmedi.");
+      throw new Error("Gemini TTS returned empty audio.");
     }
 
     return encodeGeminiAudioToMp3(
@@ -206,7 +232,15 @@ async function callGeminiSingleTts(
       useSpeechMetadata &&
       /speechMetadata|speech_metadata|Unknown name/i.test(msg)
     ) {
-      return callGeminiSingleTts(ai, model, text, voiceName, stylePrompt, false);
+      return callGeminiSingleTts(
+        ai,
+        model,
+        text,
+        voiceName,
+        locale,
+        stylePrompt,
+        false
+      );
     }
     throw err;
   }
@@ -218,6 +252,7 @@ async function callGeminiMultiSpeakerTts(
   turns: Array<{ speaker: "female" | "male"; text: string }>,
   femaleVoice: string,
   maleVoice: string,
+  locale: string,
   stylePrompt: string,
   useStructuredParts = true
 ): Promise<Buffer> {
@@ -247,7 +282,7 @@ async function callGeminiMultiSpeakerTts(
       config: {
         responseModalities: ["AUDIO"],
         speechConfig: {
-          languageCode: "tr-TR",
+          languageCode: locale,
           multiSpeakerVoiceConfig: {
             speakerVoiceConfigs: [
               {
@@ -276,7 +311,7 @@ async function callGeminiMultiSpeakerTts(
       (p) => p.inlineData?.data
     );
     if (!audioPart?.inlineData?.data) {
-      throw new Error("Gemini çoklu konuşmacı ses verisi döndürmedi.");
+      throw new Error("Gemini multi-speaker TTS returned empty audio.");
     }
 
     return encodeGeminiAudioToMp3(
@@ -295,6 +330,7 @@ async function callGeminiMultiSpeakerTts(
         turns,
         femaleVoice,
         maleVoice,
+        locale,
         stylePrompt,
         false
       );
@@ -313,7 +349,6 @@ async function runWithGeminiTtsFallback(
   let sawExplicitDailyQuota = false;
   let allReturned404 = true;
 
-  // Alternate starting model AND starting API key across requests to double free RPM/RPD capacity!
   const turnTick = ttsRoundRobinCounter++;
   const startModelIdx = turnTick % PRIMARY_GEMINI_TTS_MODELS.length;
   const orderedModels = [
@@ -356,10 +391,9 @@ async function runWithGeminiTtsFallback(
             allReturned404 = false;
           }
           if (isInvalidKey) {
-            throw Object.assign(
-              new Error("GEMINI_API_KEY geçersiz görünüyor."),
-              { code: "INVALID_API_KEY" as TtsErrorCode }
-            );
+            throw Object.assign(new Error("Invalid GEMINI_API_KEY."), {
+              code: "INVALID_API_KEY" as TtsErrorCode,
+            });
           }
           if (isRateLimited) {
             sawRateLimit = true;
@@ -409,7 +443,7 @@ async function runWithGeminiTtsFallback(
         return NextResponse.json(
           {
             code: "INVALID_API_KEY" satisfies TtsErrorCode,
-            error: "GEMINI_API_KEY geçersiz görünüyor.",
+            error: "Invalid GEMINI_API_KEY.",
           },
           { status: 400 }
         );
@@ -419,20 +453,18 @@ async function runWithGeminiTtsFallback(
   }
 
   if (sawRateLimit) {
-    // First rate-limit hit without explicit PerDay -> instruct client to pause ~25s for RPM reset and retry!
     if (!sawExplicitDailyQuota && !isRetryAfterWait) {
       return NextResponse.json(
         {
           code: "TTS_RATE_LIMITED_RPM" satisfies TtsErrorCode,
           retryAfterSeconds: 26,
           error:
-            "Dakikalık ücretsiz AI ses hız sınırına ulaşıldı; kısa süre beklenip devam edilecek.",
+            "Per-minute free AI voice rate limit reached; retrying automatically.",
         },
         { status: 429 }
       );
     }
 
-    // Still rate-limited even after waiting -> daily free quota exhausted, switch to unlimited voices
     const blockedUntil = Date.now() + 4 * 60 * 60 * 1000;
     serverDailyTtsBlockedUntil = blockedUntil;
 
@@ -442,7 +474,7 @@ async function runWithGeminiTtsFallback(
         isDailyQuota: true,
         blockedUntil,
         error:
-          "Günlük ücretsiz Gemini AI ses kotası doldu; sınırsız standart Türkçe seslere geçildi.",
+          "Daily free Gemini AI voice quota reached; switched to unlimited standard voices.",
       },
       { status: 429 }
     );
@@ -451,7 +483,7 @@ async function runWithGeminiTtsFallback(
   const message =
     lastError instanceof Error
       ? lastError.message
-      : "Gemini ses üretimi sırasında hata oluştu.";
+      : "Error generating speech audio.";
   return NextResponse.json(
     { code: "TTS_FAILED" satisfies TtsErrorCode, error: message },
     { status: 500 }
@@ -495,11 +527,20 @@ export async function POST(request: Request) {
       turns?: unknown;
       femaleVoice?: unknown;
       maleVoice?: unknown;
+      audioLang?: unknown;
       rate?: unknown;
       pitch?: unknown;
       tone?: unknown;
       isRetryAfterWait?: unknown;
     };
+
+    const audioLang: AudioLang =
+      typeof body.audioLang === "string" &&
+      ALLOWED_AUDIO_LANGS.has(body.audioLang as AudioLang)
+        ? (body.audioLang as AudioLang)
+        : "tr";
+
+    const langCfg = AUDIO_LANGUAGES[audioLang] ?? AUDIO_LANGUAGES.tr;
 
     const rate =
       typeof body.rate === "string" && RATE_REGEX.test(body.rate)
@@ -515,14 +556,14 @@ export async function POST(request: Request) {
         : "warm";
     const isRetryAfterWait = body.isRetryAfterWait === true;
 
-    // 1. Multi-speaker Gemini TTS batch request (up to 20 turns per call!)
+    // 1. Multi-speaker Gemini TTS batch request
     if (Array.isArray(body.turns) && body.turns.length > 0) {
       const apiKeys = getApiKeys();
       if (apiKeys.length === 0) {
         return NextResponse.json(
           {
             code: "NO_API_KEY" satisfies TtsErrorCode,
-            error: "GEMINI_API_KEY tanımlı değil.",
+            error: "GEMINI_API_KEY not configured.",
           },
           { status: 503 }
         );
@@ -542,7 +583,7 @@ export async function POST(request: Request) {
 
       if (parsedTurns.length === 0) {
         return NextResponse.json(
-          { error: "Geçerli diyalog satırı bulunamadı." },
+          { error: "No valid dialogue turns provided." },
           { status: 400 }
         );
       }
@@ -557,7 +598,7 @@ export async function POST(request: Request) {
           ? body.maleVoice
           : "Charon";
 
-      const stylePrompt = buildGeminiStylePrompt(tone, rate);
+      const stylePrompt = buildGeminiStylePrompt(audioLang, tone, rate);
 
       return await runWithGeminiTtsFallback(
         apiKeys,
@@ -569,6 +610,7 @@ export async function POST(request: Request) {
             parsedTurns,
             femaleVoice,
             maleVoice,
+            langCfg.locale,
             stylePrompt
           )
       );
@@ -577,7 +619,7 @@ export async function POST(request: Request) {
     // 2. Single-speaker TTS request
     if (typeof body.text !== "string" || !body.text.trim()) {
       return NextResponse.json(
-        { error: "Seslendirilecek metin boş olamaz." },
+        { error: "Text cannot be empty." },
         { status: 400 }
       );
     }
@@ -592,7 +634,7 @@ export async function POST(request: Request) {
         return NextResponse.json(
           {
             code: "NO_API_KEY" satisfies TtsErrorCode,
-            error: "GEMINI_API_KEY tanımlı değil.",
+            error: "GEMINI_API_KEY not configured.",
           },
           { status: 503 }
         );
@@ -602,13 +644,13 @@ export async function POST(request: Request) {
       if (trimmedText.length > MAX_SINGLE_TEXT_LENGTH) {
         return NextResponse.json(
           {
-            error: `Tek parçada en fazla ${MAX_SINGLE_TEXT_LENGTH} karakter seslendirilebilir.`,
+            error: `Maximum ${MAX_SINGLE_TEXT_LENGTH} characters per chunk.`,
           },
           { status: 400 }
         );
       }
 
-      const stylePrompt = buildGeminiStylePrompt(tone, rate);
+      const stylePrompt = buildGeminiStylePrompt(audioLang, tone, rate);
       return await runWithGeminiTtsFallback(
         apiKeys,
         isRetryAfterWait,
@@ -618,19 +660,20 @@ export async function POST(request: Request) {
             model,
             trimmedText,
             requestedVoice,
+            langCfg.locale,
             stylePrompt
           )
       );
     }
 
-    // 2b. Unlimited Edge TTS Fallback (Emel / Ahmet)
+    // 2b. Unlimited Edge TTS Fallback (localized per audioLang)
     const edgeVoice = EDGE_VOICES.has(requestedVoice)
       ? requestedVoice
-      : "tr-TR-EmelNeural";
-    const cleanText = sanitizeForEdgeTts(body.text);
+      : langCfg.edgeFemaleVoice;
+    const cleanText = sanitizeForEdgeTts(body.text, audioLang);
     if (!cleanText) {
       return NextResponse.json(
-        { error: "Geçerli seslendirilebilir metin bulunamadı." },
+        { error: "No speakable text found." },
         { status: 400 }
       );
     }
@@ -655,7 +698,7 @@ export async function POST(request: Request) {
     }
 
     if (!audioBuffer || lastError) {
-      throw lastError ?? new Error("Ses üretilemedi.");
+      throw lastError ?? new Error("Speech synthesis failed.");
     }
 
     return new Response(new Uint8Array(audioBuffer), {
@@ -668,9 +711,7 @@ export async function POST(request: Request) {
     });
   } catch (error) {
     const message =
-      error instanceof Error
-        ? error.message
-        : "Seslendirme sırasında beklenmeyen bir hata oluştu.";
+      error instanceof Error ? error.message : "Unexpected TTS error.";
     return NextResponse.json(
       { code: "TTS_FAILED" satisfies TtsErrorCode, error: message },
       { status: 500 }
